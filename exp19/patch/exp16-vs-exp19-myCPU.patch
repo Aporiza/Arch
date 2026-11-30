@@ -1,0 +1,1481 @@
+diff --git a/myCPU/addr_translate.v b/myCPU/addr_translate.v
+new file mode 100644
+index 0000000000000000000000000000000000000000..729e76f99e4f9651811fa7e5f45a8eeefec5b621
+--- /dev/null
++++ b/myCPU/addr_translate.v
+@@ -0,0 +1,41 @@
++`include "csr_defs.vh"
++
++// IF 和 EX 各例化一份地址翻译逻辑，共用 CSR 中的翻译配置。
++// 直接地址模式下 PA 等于 VA。分页模式下优先匹配 DMW0、DMW1，再使用 TLB。
++module addr_translate #(
++    parameter FETCH = 0  // 1 为取指，0 为数据访存，用于区分页无效的异常码
++) (
++    input  wire [31:0] va,
++    input  wire        is_store,
++    input  wire        paging,
++    input  wire [1:0]  plv,
++    input  wire [31:0] dmw0,
++    input  wire [31:0] dmw1,
++    input  wire        tlb_found,
++    input  wire [5:0]  tlb_ps,
++    input  wire [19:0] tlb_ppn,
++    input  wire [1:0]  tlb_plv,
++    input  wire        tlb_d,
++    input  wire        tlb_v,
++    output wire [31:0] pa,
++    output wire [5:0]  ecode
++);
++// DMW 的 VSEG[31:29] 匹配 VA 段号，PLV0/PLV3 使能位控制对应级别是否可用。
++wire dmw0_hit = va[31:29] == dmw0[31:29] &&
++                ((plv == 2'd0 && dmw0[0]) || (plv == 2'd3 && dmw0[3]));
++wire dmw1_hit = va[31:29] == dmw1[31:29] &&
++                ((plv == 2'd0 && dmw1[0]) || (plv == 2'd3 && dmw1[3]));
++// TLB 已选好奇页或偶页。用该页的 PPN 拼接 VA 的页内偏移。
++wire [31:0] page_pa = tlb_ps == 6'd21 ? {tlb_ppn[19:9], va[20:0]} :
++                                        {tlb_ppn, va[11:0]};
++assign pa = !paging  ? va :
++            dmw0_hit ? {dmw0[27:25], va[28:0]} :
++            dmw1_hit ? {dmw1[27:25], va[28:0]} : page_pa;
++// 异常按未命中、页无效、特权级不符、写入未置脏页的顺序判断。
++// ecode 为零时翻译成功，IF 和 EX 据此决定是否向 SRAM 发请求。
++assign ecode = (!paging || dmw0_hit || dmw1_hit) ? 6'b0 :
++               !tlb_found ? `ECODE_TLBR :
++               !tlb_v ? (FETCH ? `ECODE_PIF : (is_store ? `ECODE_PIS : `ECODE_PIL)) :
++               plv > tlb_plv ? `ECODE_PPI :
++               is_store && !tlb_d ? `ECODE_PME : 6'b0;
++endmodule
+diff --git a/myCPU/alu.v b/myCPU/alu.v
+index 852401b4fbf8cf149ed7f03b44b9e4f4bc0c4837..fdef39217cdd38b7e36b59b005c582526326ce80 100644
+--- a/myCPU/alu.v
++++ b/myCPU/alu.v
+@@ -1,28 +1,30 @@
++// 组合运算单元。完整结果送 EX/MEM，普通运算结果单独送 EX 前递。
+ module alu(
+   // [11:0] 为原有算术逻辑操作，[14:12] 为乘法；[18:15] 由 EX 除法器处理。
+   input  wire [18:0] alu_op,
+   input  wire [31:0] alu_src1,
+   input  wire [31:0] alu_src2,
+-  output wire [31:0] alu_result
++  output wire [31:0] alu_result,
++  output wire [31:0] alu_base_result
+ );
+ 
+-wire op_add;   //add operation
+-wire op_sub;   //sub operation
+-wire op_slt;   //signed compared and set less than
+-wire op_sltu;  //unsigned compared and set less than
+-wire op_and;   //bitwise and
+-wire op_nor;   //bitwise nor
+-wire op_or;    //bitwise or
+-wire op_xor;   //bitwise xor
+-wire op_sll;   //logic left shift
+-wire op_srl;   //logic right shift
+-wire op_sra;   //arithmetic right shift
+-wire op_lui;   //Load Upper Immediate
+-wire op_mul;   // low 32 bits of signed multiplication
+-wire op_mulh;  // high 32 bits of signed multiplication
+-wire op_mulhu; // high 32 bits of unsigned multiplication
+-
+-// control code decomposition
++wire op_add;
++wire op_sub;
++wire op_slt;
++wire op_sltu;
++wire op_and;
++wire op_nor;
++wire op_or;
++wire op_xor;
++wire op_sll;
++wire op_srl;
++wire op_sra;
++wire op_lui;
++wire op_mul;
++wire op_mulh;
++wire op_mulhu;
++
++// ID 传入独热运算控制位。
+ assign op_add  = alu_op[ 0];
+ assign op_sub  = alu_op[ 1];
+ assign op_slt  = alu_op[ 2];
+@@ -67,7 +69,7 @@ wire [31:0] mul_result   = signed_product_66[31:0];
+ wire [31:0] mulh_result  = signed_product_66[63:32];
+ wire [31:0] mulhu_result = unsigned_product_66[63:32];
+ 
+-// 32-bit adder
++// 加法、减法和大小比较共用 32 位加法器。
+ wire [31:0] adder_a;
+ wire [31:0] adder_b;
+ wire        adder_cin;
+@@ -75,57 +77,46 @@ wire [31:0] adder_result;
+ wire        adder_cout;
+ 
+ assign adder_a   = alu_src1;
+-assign adder_b   = (op_sub | op_slt | op_sltu) ? ~alu_src2 : alu_src2;  //src1 - src2 rj-rk
++assign adder_b   = (op_sub | op_slt | op_sltu) ? ~alu_src2 : alu_src2;
+ assign adder_cin = (op_sub | op_slt | op_sltu) ? 1'b1      : 1'b0;
+ assign {adder_cout, adder_result} = adder_a + adder_b + adder_cin;
+ 
+-// ADD, SUB result
+ assign add_sub_result = adder_result;
+ 
+-// SLT result
+-assign slt_result[31:1] = 31'b0;   //rj < rk 1
++// 有符号比较先区分操作数符号，符号相同时再看差值的符号。
++assign slt_result[31:1] = 31'b0;
+ assign slt_result[0]    = (alu_src1[31] & ~alu_src2[31])
+                         | ((alu_src1[31] ~^ alu_src2[31]) & adder_result[31]);
+ 
+-// SLTU result
++// 无符号减法没有进位时发生借位，说明第一个操作数更小。
+ assign sltu_result[31:1] = 31'b0;
+ assign sltu_result[0]    = ~adder_cout;
+ 
+-/* answer
+- * bug：or运算逻辑错误
+- */
+-// bitwise operation
++// 按位逻辑。LU12I 的高位立即数已在 ID 组装好。
+ assign and_result = alu_src1 & alu_src2;
+ assign or_result  = alu_src1 | alu_src2;
+ assign nor_result = ~or_result;
+ assign xor_result = alu_src1 ^ alu_src2;
+ assign lui_result = alu_src2;
+ 
+-/* answer
+- * bug：移位的操作数错误
+- */
+-// SLL result
+-assign sll_result = alu_src1 << alu_src2[4:0];   //rj << i5
+-
+-// SRL, SRA result
+-assign sr64_result = {{32{op_sra & alu_src1[31]}}, alu_src1[31:0]} >> alu_src2[4:0]; //rj >> i5
+-
+-/* answer
+- * bug：位宽错误
+- */
++// 位移量取第二操作数的低五位。逻辑右移补零，算术右移补符号位。
++assign sll_result = alu_src1 << alu_src2[4:0];
++assign sr64_result = {{32{op_sra & alu_src1[31]}}, alu_src1[31:0]} >> alu_src2[4:0];
+ assign sr_result   = sr64_result[31:0];
+ 
+-// final result mux
+-assign alu_result = ({32{op_add|op_sub}} & add_sub_result)
+-                  | ({32{op_slt       }} & slt_result)
+-                  | ({32{op_sltu      }} & sltu_result)
+-                  | ({32{op_and       }} & and_result)
+-                  | ({32{op_nor       }} & nor_result)
+-                  | ({32{op_or        }} & or_result)
+-                  | ({32{op_xor       }} & xor_result)
+-                  | ({32{op_lui       }} & lui_result)
+-                  | ({32{op_sll       }} & sll_result)
+-                  | ({32{op_srl|op_sra}} & sr_result)
++// 普通运算单独输出，EX 到 ID 的前递路径无需经过乘积选择。
++assign alu_base_result = ({32{op_add|op_sub}} & add_sub_result)
++                       | ({32{op_slt       }} & slt_result)
++                       | ({32{op_sltu      }} & sltu_result)
++                       | ({32{op_and       }} & and_result)
++                       | ({32{op_nor       }} & nor_result)
++                       | ({32{op_or        }} & or_result)
++                       | ({32{op_xor       }} & xor_result)
++                       | ({32{op_lui       }} & lui_result)
++                       | ({32{op_sll       }} & sll_result)
++                       | ({32{op_srl|op_sra}} & sr_result);
++
++assign alu_result = alu_base_result
+                   | ({32{op_mul      }} & mul_result)
+                   | ({32{op_mulh     }} & mulh_result)
+                   | ({32{op_mulhu    }} & mulhu_result);
+diff --git a/myCPU/csr.v b/myCPU/csr.v
+index 5d8633c9f1e13ca97c85573972afebe8dca34988..5a478857570b41e1a333a1c32058f008147eaf25 100644
+--- a/myCPU/csr.v
++++ b/myCPU/csr.v
+@@ -20,12 +20,27 @@ module csr (
+     input  wire [31:0] wb_badv,
+     input  wire        ertn_flush,
+     output wire [31:0] ex_entry,
+-    output wire [31:0] ex_era
++    output wire [31:0] ex_era,
++    // WB 已检查指令有效性和异常。tlb_op 的每一位对应一种提交操作。
++    input  wire [4:0]  tlb_op,
++    input  wire [4:0]  inv_op,
++    input  wire [9:0]  inv_asid,
++    input  wire [18:0] inv_vppn,
++    // IF 和 EX 的组合翻译端口，分别返回物理地址和异常码。
++    output wire [1:0]  current_plv,
++    input  wire [31:0] fetch_va,
++    output wire [31:0] fetch_pa,
++    output wire [5:0]  fetch_ecode,
++    input  wire [31:0] data_va,
++    input  wire        data_store,
++    output wire [31:0] data_pa,
++    output wire [5:0]  data_ecode
+ );
+ 
+-// 本阶段尚无 MMU/Cache：DA=1，PG/DATF/DATM=0；仅 PLV、IE 可写。
+ reg [1:0] crmd_plv;
+ reg       crmd_ie;
++reg       crmd_da, crmd_pg;
++reg [1:0] crmd_datf, crmd_datm;
+ reg [1:0] prmd_pplv;
+ reg       prmd_pie;
+ reg [1:0] estat_sw;
+@@ -35,10 +50,140 @@ reg [31:0] era;
+ reg [25:0] eentry_va;
+ reg [31:0] save0, save1, save2, save3;
+ 
++// TLBIDX 保存表项索引、页大小和不存在标志 NE。
++// TLBEHI 保存虚双页号，TLBELO0/1 保存偶页和奇页的映射及属性。
++reg [25:0] tlbrentry_pa;
++reg [3:0]  tlbidx_index;
++reg [5:0]  tlbidx_ps;
++reg        tlbidx_ne;
++reg [18:0] tlbehi_vppn;
++reg [27:0] tlbelo0, tlbelo1;
++reg [9:0]  asid;
++reg [31:0] dmw0, dmw1;
++reg [4:0]  fill_lfsr;
++
+ wire [31:0] masked_value = (csr_wmask & csr_wdata) |
+                            (~csr_wmask & csr_rdata);
+-assign ex_entry = {eentry_va, 6'b0};
++wire refill_ex = wb_ecode == `ECODE_TLBR;
++wire tlb_ex = refill_ex || wb_ecode == `ECODE_PIL ||
++              wb_ecode == `ECODE_PIS || wb_ecode == `ECODE_PIF ||
++              wb_ecode == `ECODE_PME || wb_ecode == `ECODE_PPI;
++// CRMD.DA=1、PG=0 为直接地址模式。DA=0、PG=1 时启用 DMW/TLB。
++wire paging = !crmd_da && crmd_pg;
++assign ex_entry = refill_ex ? {tlbrentry_pa, 6'b0} : {eentry_va, 6'b0};
+ assign ex_era = era;
++assign current_plv = crmd_plv;
++
++wire tlbsrch, tlbrd, tlbwr, tlbfill, invtlb;
++assign {tlbsrch, tlbrd, tlbwr, tlbfill, invtlb} = tlb_op;
++wire        s0_found, s1_found;
++wire [3:0]  s1_index;
++wire [19:0] s0_ppn, s1_ppn;
++wire [5:0]  s0_ps, s1_ps;
++wire [1:0]  s0_plv, s1_plv;
++wire        s0_v, s1_d, s1_v;
++
++wire        r_e, r_g;
++wire [18:0] r_vppn;
++wire [5:0]  r_ps;
++wire [9:0]  r_asid;
++wire [19:0] r_ppn0, r_ppn1;
++wire [1:0]  r_plv0, r_plv1, r_mat0, r_mat1;
++wire        r_d0, r_d1, r_v0, r_v1;
++
++// 数据访存使用 EX 保存的 VA。TLBSRCH 用 TLBEHI/ASID 查表，
++// INVTLB 用指令给出的 VA/ASID 清表。两条指令串行到 WB，
++// 此时年轻访存仍在 ID 等待，可以安全占用查找端口 1。
++wire [18:0] s1_vppn = invtlb  ? inv_vppn :
++                      tlbsrch ? tlbehi_vppn : data_va[31:13];
++wire        s1_va_bit12 = !(invtlb || tlbsrch) && data_va[12];
++wire [9:0]  s1_asid = invtlb ? inv_asid : asid;
++
++// CSR 按软件可见的位布局保存 TLBELO，在接口处拆分和拼接字段。
++wire [27:0] r_tlbelo0 = {r_ppn0, 1'b0, r_g, r_mat0, r_plv0, r_d0, r_v0};
++wire [27:0] r_tlbelo1 = {r_ppn1, 1'b0, r_g, r_mat1, r_plv1, r_d1, r_v1};
++
++tlb u_tlb (
++    .clk           (clk),
++    .resetn        (resetn),
++
++    .s0_vppn       (fetch_va[31:13]),
++    .s0_va_bit12   (fetch_va[12]),
++    .s0_asid       (asid),
++    .s0_found      (s0_found),
++    .s0_index      (),
++    .s0_ppn        (s0_ppn),
++    .s0_ps         (s0_ps),
++    .s0_plv        (s0_plv),
++    .s0_mat        (),
++    .s0_d          (),
++    .s0_v          (s0_v),
++
++    .s1_vppn       (s1_vppn),
++    .s1_va_bit12   (s1_va_bit12),
++    .s1_asid       (s1_asid),
++    .s1_found      (s1_found),
++    .s1_index      (s1_index),
++    .s1_ppn        (s1_ppn),
++    .s1_ps         (s1_ps),
++    .s1_plv        (s1_plv),
++    .s1_mat        (),
++    .s1_d          (s1_d),
++    .s1_v          (s1_v),
++
++    .invtlb_valid  (invtlb),
++    .invtlb_op     (inv_op),
++
++    .we            (tlbwr || tlbfill),
++    .w_index       (tlbfill ? fill_lfsr[3:0] : tlbidx_index),
++    // 重填异常处理期间强制写入有效表项，平时由 TLBIDX.NE 决定。
++    .w_e           (estat_ecode == `ECODE_TLBR || !tlbidx_ne),
++    .w_vppn        (tlbehi_vppn),
++    .w_ps          (tlbidx_ps),
++    .w_asid        (asid),
++    .w_g           (tlbelo0[6] && tlbelo1[6]),
++    .w_ppn0        (tlbelo0[27:8]),
++    .w_plv0        (tlbelo0[3:2]),
++    .w_mat0        (tlbelo0[5:4]),
++    .w_d0          (tlbelo0[1]),
++    .w_v0          (tlbelo0[0]),
++    .w_ppn1        (tlbelo1[27:8]),
++    .w_plv1        (tlbelo1[3:2]),
++    .w_mat1        (tlbelo1[5:4]),
++    .w_d1          (tlbelo1[1]),
++    .w_v1          (tlbelo1[0]),
++
++    .r_index       (tlbidx_index),
++    .r_e           (r_e),
++    .r_vppn        (r_vppn),
++    .r_ps          (r_ps),
++    .r_asid        (r_asid),
++    .r_g           (r_g),
++    .r_ppn0        (r_ppn0),
++    .r_plv0        (r_plv0),
++    .r_mat0        (r_mat0),
++    .r_d0          (r_d0),
++    .r_v0          (r_v0),
++    .r_ppn1        (r_ppn1),
++    .r_plv1        (r_plv1),
++    .r_mat1        (r_mat1),
++    .r_d1          (r_d1),
++    .r_v1          (r_v1)
++);
++
++addr_translate #(.FETCH(1)) u_fetch_translate (
++    .va(fetch_va), .is_store(1'b0), .paging(paging), .plv(crmd_plv),
++    .dmw0(dmw0), .dmw1(dmw1), .tlb_found(s0_found), .tlb_ps(s0_ps),
++    .tlb_ppn(s0_ppn), .tlb_plv(s0_plv), .tlb_d(1'b0), .tlb_v(s0_v),
++    .pa(fetch_pa), .ecode(fetch_ecode)
++);
++
++addr_translate u_data_translate (
++    .va(data_va), .is_store(data_store), .paging(paging), .plv(crmd_plv),
++    .dmw0(dmw0), .dmw1(dmw1), .tlb_found(s1_found), .tlb_ps(s1_ps),
++    .tlb_ppn(s1_ppn), .tlb_plv(s1_plv), .tlb_d(s1_d), .tlb_v(s1_v),
++    .pa(data_pa), .ecode(data_ecode)
++);
+ 
+ reg [12:0] ecfg_lie;
+ reg [7:0]  estat_hw;
+@@ -57,12 +202,21 @@ assign has_int = crmd_ie && (|(ecfg_lie & interrupt_status));
+ 
+ always @(*) begin
+     case (csr_num)
+-        `CSR_CRMD:   csr_rdata = {28'b0, 1'b1, crmd_ie, crmd_plv};
++        `CSR_CRMD:   csr_rdata = {23'b0, crmd_datm, crmd_datf, crmd_pg,
++                                crmd_da, crmd_ie, crmd_plv};
+         `CSR_PRMD:   csr_rdata = {29'b0, prmd_pie, prmd_pplv};
+         `CSR_ESTAT:  csr_rdata = {1'b0, estat_esubcode, estat_ecode,
+                                 3'b0, interrupt_status};
+         `CSR_ERA:    csr_rdata = era;
+-        `CSR_EENTRY: csr_rdata = ex_entry;
++        `CSR_EENTRY: csr_rdata = {eentry_va, 6'b0};
++        `CSR_TLBIDX: csr_rdata = {tlbidx_ne, 1'b0, tlbidx_ps, 20'b0, tlbidx_index};
++        `CSR_TLBEHI: csr_rdata = {tlbehi_vppn, 13'b0};
++        `CSR_TLBELO0: csr_rdata = {4'b0, tlbelo0};
++        `CSR_TLBELO1: csr_rdata = {4'b0, tlbelo1};
++        `CSR_ASID:   csr_rdata = {8'b0, 8'd10, 6'b0, asid};
++        `CSR_TLBRENTRY: csr_rdata = {tlbrentry_pa, 6'b0};
++        `CSR_DMW0:   csr_rdata = dmw0;
++        `CSR_DMW1:   csr_rdata = dmw1;
+         `CSR_SAVE0:  csr_rdata = save0;
+         `CSR_SAVE1:  csr_rdata = save1;
+         `CSR_SAVE2:  csr_rdata = save2;
+@@ -82,18 +236,92 @@ always @(posedge clk) begin
+     if (!resetn) begin
+         crmd_plv <= 2'b0;
+         crmd_ie <= 1'b0;
++        crmd_da <= 1'b1;
++        crmd_pg <= 1'b0;
++        crmd_datf <= 2'b0;
++        crmd_datm <= 2'b0;
+     end else if (wb_ex) begin
+         crmd_plv <= 2'b0;
+         crmd_ie <= 1'b0;
++        // 重填入口使用物理地址，可在缺少 TLB 映射时执行处理程序。
++        if (refill_ex) begin
++            crmd_da <= 1'b1;
++            crmd_pg <= 1'b0;
++        end
+     end else if (ertn_flush) begin
+         crmd_plv <= prmd_pplv;
+         crmd_ie <= prmd_pie;
++        // 从重填异常返回时恢复分页，ERA 仍按虚地址执行翻译。
++        if (estat_ecode == `ECODE_TLBR) begin
++            crmd_da <= 1'b0;
++            crmd_pg <= 1'b1;
++        end
+     end else if (csr_we && csr_num == `CSR_CRMD) begin
+         crmd_plv <= masked_value[1:0];
+         crmd_ie <= masked_value[2];
++        crmd_da <= masked_value[3];
++        crmd_pg <= masked_value[4];
++        crmd_datf <= masked_value[6:5];
++        crmd_datm <= masked_value[8:7];
+     end
+ end
+ 
++// TLB 管理和软件 CSR 写都在 WB 的上升沿提交，异常更新拥有优先级。
++always @(posedge clk) begin
++    if (!resetn) begin
++        tlbidx_index <= 4'b0;
++        tlbidx_ps <= 6'b0;
++        tlbidx_ne <= 1'b1;
++        tlbehi_vppn <= 19'b0;
++        tlbelo0 <= 28'b0;
++        tlbelo1 <= 28'b0;
++        asid <= 10'b0;
++        tlbrentry_pa <= 26'b0;
++        dmw0 <= 32'b0;
++        dmw1 <= 32'b0;
++    end else if (wb_ex && tlb_ex) begin
++        // 记录故障虚双页号，软件可据此查页表或执行 TLBSRCH。
++        tlbehi_vppn <= wb_badv[31:13];
++    end else if (tlbsrch) begin
++        // 查找失败时只置 NE，保留原 INDEX。
++        tlbidx_ne <= !s1_found;
++        if (s1_found)
++            tlbidx_index <= s1_index;
++    end else if (tlbrd) begin
++        // 读取不存在的项保留 INDEX，其余映射字段按规范清零。
++        tlbidx_ne <= !r_e;
++        tlbidx_ps <= r_e ? r_ps : 6'b0;
++        tlbehi_vppn <= r_e ? r_vppn : 19'b0;
++        tlbelo0 <= r_e ? r_tlbelo0 : 28'b0;
++        tlbelo1 <= r_e ? r_tlbelo1 : 28'b0;
++        asid <= r_e ? r_asid : 10'b0;
++    end else if (csr_we) begin
++        case (csr_num)
++            `CSR_TLBIDX: begin
++                tlbidx_index <= masked_value[3:0];
++                tlbidx_ps <= masked_value[29:24];
++                tlbidx_ne <= masked_value[31];
++            end
++            `CSR_TLBEHI: tlbehi_vppn <= masked_value[31:13];
++            `CSR_TLBELO0: tlbelo0 <= masked_value[27:0] & 28'hfffff7f;
++            `CSR_TLBELO1: tlbelo1 <= masked_value[27:0] & 28'hfffff7f;
++            `CSR_ASID: asid <= masked_value[9:0];
++            `CSR_TLBRENTRY: tlbrentry_pa <= masked_value[31:6];
++            `CSR_DMW0: dmw0 <= masked_value & 32'hee000039;
++            `CSR_DMW1: dmw1 <= masked_value & 32'hee000039;
++            default: begin end
++        endcase
++    end
++end
++
++// TLBFILL 采样自由运行的 5 位 LFSR，低四位可以选到全部 16 个表项。
++always @(posedge clk) begin
++    if (!resetn)
++        fill_lfsr <= 5'd1;
++    else
++        fill_lfsr <= {fill_lfsr[3:0], fill_lfsr[4] ^ fill_lfsr[2]};
++end
++
+ // 稳定计数器不受流水线停顿影响，每个时钟周期递增一次。
+ always @(posedge clk) begin
+     if (!resetn)
+@@ -172,7 +400,7 @@ always @(posedge clk) begin
+     if (!resetn)
+         badv <= 32'b0;
+     else if (wb_ex && ((wb_ecode == `ECODE_ADE && wb_esubcode == `ESUBCODE_ADEF) ||
+-                       wb_ecode == `ECODE_ALE))
++                       wb_ecode == `ECODE_ALE || tlb_ex))
+         badv <= wb_badv;
+     else if (csr_we && csr_num == `CSR_BADV)
+         badv <= masked_value;
+diff --git a/myCPU/csr_defs.vh b/myCPU/csr_defs.vh
+index 29c5c8803a3082926109b67dbe68fa5b2153fb38..9f02686735991c54995118913f142f454eab7dee 100644
+--- a/myCPU/csr_defs.vh
++++ b/myCPU/csr_defs.vh
+@@ -9,6 +9,11 @@
+ `define CSR_ERA       14'h0006
+ `define CSR_BADV      14'h0007
+ `define CSR_EENTRY    14'h000c
++`define CSR_TLBIDX    14'h0010
++`define CSR_TLBEHI    14'h0011
++`define CSR_TLBELO0   14'h0012
++`define CSR_TLBELO1   14'h0013
++`define CSR_ASID      14'h0018
+ `define CSR_SAVE0     14'h0030
+ `define CSR_SAVE1     14'h0031
+ `define CSR_SAVE2     14'h0032
+@@ -17,16 +22,29 @@
+ `define CSR_TCFG      14'h0041
+ `define CSR_TVAL      14'h0042
+ `define CSR_TICLR     14'h0044
++`define CSR_TLBRENTRY 14'h0088
++`define CSR_DMW0      14'h0180
++`define CSR_DMW1      14'h0181
+ 
+-// {csr_re, csr_we, ertn, syscall, csr_num[13:0], wmask[31:0], wdata[31:0]}
+-`define CSR_BUS_WD    82
++// CSR 总线从 ID 传到 WB。
++// [88:84] 为 TLB 操作位，[83:82] 为计数器读取标志。
++// [81:0] 为 {csr_re, csr_we, ertn, syscall, csr_num, wmask, wdata}。
++`define CSR_BUS_WD    89
+ `define CSR_BUS_RE    81
+ `define CSR_BUS_WE    80
+ `define CSR_BUS_ERTN  79
++// 五个 TLB 操作位按 TLBSRCH、TLBRD、TLBWR、TLBFILL、INVTLB 排列。
++`define CSR_BUS_SRCH  88
++`define CSR_BUS_RD    87
++`define CSR_BUS_WR    86
++`define CSR_BUS_FILL  85
++`define CSR_BUS_INV   84
+ 
+-// 异常逐项携带到 WB，再按优先级编码；总线为 {flags[5:0], badv/pc}。
++// 异常总线 [43:38] 为扩展异常码，包含地址翻译和指令特权级异常。
++// [37:32] 为原有异常标志，[31:0] 为异常对应的虚地址或指令 PC。
++// 扩展异常码为零时，由原有标志判断是否存在异常。
+ `define EX_FLAGS_WD   6
+-`define EX_BUS_WD     38
++`define EX_BUS_WD     44
+ `define EX_INT        5
+ `define EX_ADEF       4
+ `define EX_ALE        3
+@@ -35,11 +53,18 @@
+ `define EX_INE        0
+ 
+ `define ECODE_INT     6'h00
++`define ECODE_PIL     6'h01
++`define ECODE_PIS     6'h02
++`define ECODE_PIF     6'h03
++`define ECODE_PME     6'h04
++`define ECODE_PPI     6'h07
+ `define ECODE_ADE     6'h08
+ `define ECODE_ALE     6'h09
+ `define ECODE_SYS     6'h0b
+ `define ECODE_BRK     6'h0c
+ `define ECODE_INE     6'h0d
++`define ECODE_IPE     6'h0e
++`define ECODE_TLBR    6'h3f
+ `define ESUBCODE_ADEF 9'b0
+ 
+ `endif
+diff --git a/myCPU/ex_stage.v b/myCPU/ex_stage.v
+index aede8e17e177fd41c60b42277b57b72f18aef614..1bfd6b6020b20c196efabf4911f9e04ae75b36d3 100644
+--- a/myCPU/ex_stage.v
++++ b/myCPU/ex_stage.v
+@@ -1,4 +1,6 @@
+-// EX：运算、地址对齐检查和类 SRAM 地址请求，保存 EX/MEM 流水寄存器。
++`include "csr_defs.vh"
++
++// EX：运算、地址翻译、对齐检查和类 SRAM 地址请求，保存 EX/MEM 流水寄存器。
+ // 存储数据、目的寄存器号和后续阶段控制位随指令一起传递。
+ module ex_stage (
+     // 时钟与低有效同步复位
+@@ -8,6 +10,12 @@ module ex_stage (
+     input  wire         mem_allow_in,  // MEM 入口槽能否更新
+     input  wire         mem_req_block, // 旧访存/异常/ertn 禁止年轻访存发请求
+ 
++    // 将已锁存的 VA 送去翻译，再保存返回的 PA 和异常码。
++    output wire [31:0]  data_va,
++    output wire         data_store,
++    input  wire [31:0]  data_pa,
++    input  wire [5:0]   data_ecode,
++
+     // 来自 ID/EX 的操作数与控制信号
+     input  wire         id_ex_valid,
+     input  wire [31:0]  id_ex_pc,
+@@ -23,8 +31,8 @@ module ex_stage (
+     input  wire         id_ex_load_unsigned,
+     input  wire         id_ex_gr_we,
+     input  wire [4:0]   id_ex_dest,
+-    input  wire [83:0]  id_ex_csr_bus,
+-    input  wire [37:0]  id_ex_ex_bus,
++    input  wire [`CSR_BUS_WD-1:0] id_ex_csr_bus,
++    input  wire [`EX_BUS_WD-1:0] id_ex_ex_bus,
+ 
+     // 本级为空，或工作完成且 MEM 可接收时，才允许 ID 更新 ID/EX。
+     output wire         allow_in,
+@@ -39,7 +47,7 @@ module ex_stage (
+     input  wire         data_sram_addr_ok,
+ 
+     // 当前 EX 指令的相关信息反馈给 ID。
+-    // 算术/逻辑结果可直接前递；load 和 CSR 结果需等待 WB。
++    // 普通 ALU 结果可直接前递，乘法等到 MEM，load 和 CSR 等到 WB。
+     output wire         ex_pending_we,
+     output wire [4:0]   ex_pending_dest,
+     output wire         ex_forward_we,
+@@ -57,11 +65,13 @@ module ex_stage (
+     output reg          ex_mem_load_unsigned,
+     output reg          ex_mem_gr_we,
+     output reg  [4:0]   ex_mem_dest,
+-    output reg  [83:0]  ex_mem_csr_bus,
+-    output reg  [37:0]  ex_mem_ex_bus
++    output reg  [`CSR_BUS_WD-1:0] ex_mem_csr_bus,
++    output reg  [`EX_BUS_WD-1:0] ex_mem_ex_bus
+ );
+ // ALU 操作数选择：PC 或寄存器值，立即数或第二个寄存器值
+ wire [31:0]  alu_result;
++wire [31:0]  alu_base_result;
++wire         is_mul = |id_ex_alu_op[14:12];
+ wire         is_div = |id_ex_alu_op[18:15];
+ wire         div_complete;
+ reg          div_started;
+@@ -71,17 +81,28 @@ wire [31:0]  div_remainder;
+ wire         ex_exception;
+ wire         addr_fire;
+ wire         is_memory_access = id_ex_res_from_mem || id_ex_mem_we;
+-wire [31:0]  ex_result = is_div
+-                       ? ((id_ex_alu_op[15] | id_ex_alu_op[17])
+-                          ? div_quotient : div_remainder)
+-                       : alu_result;
++wire         earlier_exception = |id_ex_ex_bus[`EX_BUS_WD-1:32];
++// EX 分拍计算访存地址。第一拍保存 VA，第二拍保存 PA 和异常码。
++// 第三拍起，翻译成功且 MEM 可接收时发请求，等待 addr_ok。
++// 这期间 ID/EX 保持当前指令，已锁存的地址随请求保持稳定。
++reg          va_valid;
++reg          translation_valid;
++reg [31:0]   access_va;
++reg [31:0]   access_pa;
++reg [5:0]    access_ecode;
++wire [31:0]  effective_addr = id_ex_rj_value + id_ex_imm;
++wire [5:0]   access_fault = translation_valid ? access_ecode : 6'b0;
++wire [31:0]  div_result = (id_ex_alu_op[15] || id_ex_alu_op[17])
++                        ? div_quotient : div_remainder;
++wire [31:0]  ex_result = is_div ? div_result : alu_result;
+ 
+ // complete 只有一拍；MEM 可能仍在等待响应，故必须锁存本条除法已完成。
+ // 普通运算当拍就绪，除法等待结果，合法访存等待地址握手。
+ // 异常访存不向 RAM 请求，直接把异常信息交给后级，避免永远等不到 addr_ok。
+ wire div_ready = div_started && (div_done || div_complete);
+ wire ready_go = (!is_div || div_ready) &&
+-                (!is_memory_access || ex_exception || addr_fire);
++                (!is_memory_access || earlier_exception ||
++                 (translation_valid && (ex_exception || addr_fire)));
+ wire ex_to_mem_valid = id_ex_valid && ready_go;
+ wire ex_fire = ex_to_mem_valid && mem_allow_in;
+ // valid 表示当前 EX 槽中确有指令；ready_go 表示本条工作已经完成。
+@@ -89,41 +110,63 @@ wire ex_fire = ex_to_mem_valid && mem_allow_in;
+ // EX 为空则可以接收新指令，无需等待无效槽里的控制信号变为“就绪”。
+ assign allow_in = !id_ex_valid || (ready_go && mem_allow_in);
+ assign ex_pending_we   = resetn && !flush && id_ex_valid && id_ex_gr_we &&
+-                         (id_ex_res_from_mem || (|id_ex_csr_bus[83:81]) ||
++                         (id_ex_res_from_mem || is_mul || (|id_ex_csr_bus[83:81]) ||
+                           (is_div && !div_ready)) &&
+                          (id_ex_dest != 5'd0);
+ assign ex_pending_dest = id_ex_dest;
+ wire [31:0]  alu_src1 = id_ex_src1_is_pc ? id_ex_pc : id_ex_rj_value;
+ wire [31:0]  alu_src2 = id_ex_src2_is_imm ? id_ex_imm : id_ex_rkd_value;
+-// 在发出数据 SRAM 请求之前检查地址对齐。字节访问始终对齐。
+-wire ale = (id_ex_res_from_mem || id_ex_mem_we) &&
+-           (((id_ex_mem_size == 2'b10) && (|alu_result[1:0])) ||
+-            ((id_ex_mem_size == 2'b01) && alu_result[0]));
+-assign ex_exception = (|id_ex_ex_bus[37:32]) || ale;
++// PA 与 VA 的页内偏移一致。ALE 优先于翻译异常，两者均屏蔽访存请求。
++wire ale = is_memory_access && translation_valid &&
++           (((id_ex_mem_size == 2'b10) && (|access_va[1:0])) ||
++            ((id_ex_mem_size == 2'b01) && access_va[0]));
++wire translate_fault = is_memory_access && (|access_fault);
++assign ex_exception = earlier_exception || ale || translate_fault;
++assign data_va = access_va;
++assign data_store = id_ex_mem_we;
++
++// flush 丢弃未完成的地址计算，ex_fire 为下一条指令释放地址寄存器。
++always @(posedge clk) begin
++    if (!resetn || flush || ex_fire) begin
++        va_valid          <= 1'b0;
++        translation_valid <= 1'b0;
++    end else if (id_ex_valid && is_memory_access && !earlier_exception) begin
++        if (!va_valid) begin
++            va_valid  <= 1'b1;
++            access_va <= effective_addr;
++        end else if (!translation_valid) begin
++            translation_valid <= 1'b1;
++            access_pa    <= data_pa;
++            access_ecode <= data_ecode;
++        end
++    end
++end
+ 
+ // 最多一笔数据事务：仅在 MEM 能接收且没有旧事务/旧异常/ertn 时发请求。
+ // 地址一旦握手就必定同时进入 MEM，因此不需要在 EX 另设已发送标志，
+ // 也不会在下游堵塞时重复写 RAM。flush 当拍禁止一切新请求。
+ assign data_sram_req = resetn && !flush && id_ex_valid &&
+-                       is_memory_access && !ex_exception &&
++                       is_memory_access && translation_valid && !ex_exception &&
+                        mem_allow_in && !mem_req_block;
+ assign addr_fire = data_sram_req && data_sram_addr_ok;
+ assign data_sram_wr = id_ex_mem_we;
+ assign data_sram_size = id_ex_mem_size;
+-assign data_sram_addr = alu_result;
++// 地址请求携带 PA。EX/MEM 保留 VA 低位供 WB 提取字节及半字。
++assign data_sram_addr = access_pa;
+ // size 和原始地址低位共同决定写入 lane，不能把字节/半字地址强行对齐。
+-assign data_sram_wstrb = (id_ex_mem_size == 2'b00) ? (4'b0001 << alu_result[1:0]) :
+-                         (id_ex_mem_size == 2'b01) ? (alu_result[1] ? 4'b1100 : 4'b0011) :
++assign data_sram_wstrb = (id_ex_mem_size == 2'b00) ? (4'b0001 << access_va[1:0]) :
++                         (id_ex_mem_size == 2'b01) ? (access_va[1] ? 4'b1100 : 4'b0011) :
+                                                                   4'b1111;
+ assign data_sram_wdata = (id_ex_mem_size == 2'b00) ? {4{id_ex_rkd_value[7:0]}} :
+                          (id_ex_mem_size == 2'b01) ? {2{id_ex_rkd_value[15:0]}} :
+                                                                    id_ex_rkd_value;
+ 
+ alu u_alu (
+-    .alu_op     (id_ex_alu_op),
+-    .alu_src1   (alu_src1),
+-    .alu_src2   (alu_src2),
+-    .alu_result (alu_result)
++    .alu_op          (id_ex_alu_op),
++    .alu_src1        (alu_src1),
++    .alu_src2        (alu_src2),
++    .alu_result      (alu_result),
++    .alu_base_result (alu_base_result)
+ );
+ 
+ divider u_divider (
+@@ -154,12 +197,14 @@ always @(posedge clk) begin
+     end
+ end
+ 
++// 乘法结果经 EX/MEM 寄存后再前递。普通 ALU 前递使用 alu_base_result，
++// 将乘积选择和地址翻译从 EX 到 ID 的组合路径中分离。
+ assign ex_forward_we   = resetn && !flush && id_ex_valid && id_ex_gr_we &&
+-                         !id_ex_res_from_mem && !(|id_ex_csr_bus[83:81]) &&
+-                         !ex_exception && ready_go &&
++                         !is_memory_access && !is_mul && !(|id_ex_csr_bus[83:81]) &&
++                         !earlier_exception && (!is_div || div_ready) &&
+                          (id_ex_dest != 5'd0);
+ assign ex_forward_dest = id_ex_dest;
+-assign ex_forward_data = ex_result;
++assign ex_forward_data = is_div ? div_result : alu_base_result;
+ 
+ // EX/MEM：ALU 结果用于算术写回或访存地址。
+ // store_data 直接传递第二个源寄存器值，不使用经过立即数选择的 alu_src2。
+@@ -170,7 +215,7 @@ always @(posedge clk) begin
+         // MEM 堵塞时保持整组 EX/MEM；EX 未完成时向空出的 MEM 注入气泡。
+         ex_mem_valid        <= ex_to_mem_valid;
+         ex_mem_pc           <= id_ex_pc;
+-        ex_mem_alu_result   <= ex_result;
++        ex_mem_alu_result   <= is_memory_access ? access_va : ex_result;
+         ex_mem_store_data   <= id_ex_rkd_value;
+         ex_mem_res_from_mem <= id_ex_res_from_mem && !ex_exception;
+         ex_mem_mem_we       <= id_ex_mem_we && !ex_exception;
+@@ -179,9 +224,11 @@ always @(posedge clk) begin
+         ex_mem_gr_we        <= id_ex_gr_we && !ex_exception;
+         ex_mem_dest         <= id_ex_dest;
+         ex_mem_csr_bus      <= id_ex_csr_bus;
+-        ex_mem_ex_bus       <= (|id_ex_ex_bus[37:32]) ? id_ex_ex_bus :
+-                               {ale ? 6'b001000 : 6'b0,
+-                                ale ? alu_result : id_ex_ex_bus[31:0]};
++        // 保留较早发现的取指/译码异常。数据异常的 BADV 记录虚拟地址。
++        ex_mem_ex_bus       <= earlier_exception ? id_ex_ex_bus :
++                               ale ? {6'b0, 6'b001000, access_va} :
++                               translate_fault ? {access_fault, 6'b0, access_va} :
++                               id_ex_ex_bus;
+     end
+ end
+ 
+diff --git a/myCPU/id_stage.v b/myCPU/id_stage.v
+index d833348b925e7050125aa29972abad45104b2167..844cdfc87a6d66a85241f6a63fa62b2b68981f13 100644
+--- a/myCPU/id_stage.v
++++ b/myCPU/id_stage.v
+@@ -10,11 +10,13 @@ module id_stage (
+     input  wire         flush,
+     input  wire         has_int,
+     input  wire         csr_pending,
++    input  wire [1:0]   current_plv,
+ 
+     // 来自 IF/ID 的指令与 PC
+     input  wire         if_id_valid,
+     input  wire [31:0]  if_id_pc,
+     input  wire [31:0]  if_id_inst,
++    input  wire [5:0]   if_id_fetch_ecode,
+ 
+     // 来自 WB 的寄存器堆写端口
+     input  wire         rf_we,
+@@ -59,10 +61,10 @@ module id_stage (
+     output reg  [4:0]   id_ex_dest,
+     // [81:78]: CSR读、CSR写、ertn、syscall；[77:64]: CSR编号；
+     // [63:32]: 写掩码；[31:0]: 写数据。随指令传到 WB 提交。
+-    // [83:82]: {rdcntvh, rdcntvl}，其余位保持 exp12 布局。
+-    output reg  [83:0]  id_ex_csr_bus,
+-    // {异常标志[5:0], BADV/PC[31:0]}，异常编码在 WB 再统一生成。
+-    output reg  [37:0]  id_ex_ex_bus
++    // [88:84] 为 TLB 操作位，[83:82] 为 {rdcntvh, rdcntvl}。
++    output reg  [`CSR_BUS_WD-1:0] id_ex_csr_bus,
++    // {扩展异常码, 原有异常标志, BADV/PC} 由 WB 统一提交。
++    output reg  [`EX_BUS_WD-1:0] id_ex_ex_bus
+ );
+ 
+ // 指令字段提取
+@@ -172,6 +174,14 @@ wire         inst_csrrd   = (inst[31:24] == 8'h04) && (rj == 5'd0);
+ wire         inst_csrwr   = (inst[31:24] == 8'h04) && (rj == 5'd1);
+ wire         inst_csrxchg = (inst[31:24] == 8'h04) && (rj != 5'd0) && (rj != 5'd1);
+ wire         inst_ertn    = (inst == 32'h0648_3800);
++wire         inst_tlbsrch = (inst == 32'h0648_2800);
++wire         inst_tlbrd   = (inst == 32'h0648_2c00);
++wire         inst_tlbwr   = (inst == 32'h0648_3000);
++wire         inst_tlbfill = (inst == 32'h0648_3400);
++// INVTLB 的 rd 字段是操作号，rj 提供 ASID，rk 提供虚拟地址。
++wire         inst_invtlb  = (inst[31:15] == 17'h00c93) && (rd <= 5'd6);
++wire [4:0]   tlb_op = {inst_tlbsrch, inst_tlbrd, inst_tlbwr, inst_tlbfill, inst_invtlb};
++wire         is_tlb_op = |tlb_op;
+ wire         inst_syscall = (inst[31:15] == 17'h00056);
+ wire         inst_break   = (inst[31:15] == 17'h00054);
+ wire         inst_rdcntvl = (inst[31:10] == 22'h000018) && (rj == 5'd0);
+@@ -212,15 +222,19 @@ wire         is_cond_branch = inst_beq | inst_bne | inst_blt | inst_bge |
+ wire         is_load = inst_ld_w | inst_ld_b | inst_ld_h | inst_ld_bu | inst_ld_hu;
+ wire         is_store = inst_st_w | inst_st_b | inst_st_h;
+ // 所有已支持指令的白名单，未命中的编码产生 INE，不能写入 rd。
+-wire         inst_valid = (|alu_op) | is_cond_branch | inst_b | csr_re |
++wire         inst_valid = (|alu_op) | is_cond_branch | inst_b | csr_re | is_tlb_op |
+                           inst_ertn | inst_syscall | inst_break |
+                           inst_rdcntvl | inst_rdcntvh;
+ // ADEF 只表示取指地址未按 4 字节对齐；高地址本身不是本实验的 ADEF。
+ wire         adef = |if_id_pc[1:0];
+-// 各类异常独立下传，WB 再按 INT>ADEF>SYS>BRK>INE 的顺序编码 ECODE。
+-wire [5:0]   id_ex_flags = {has_int, adef, 1'b0, inst_syscall,
+-                            inst_break, !inst_valid};
+-wire         id_exception = |id_ex_flags;
++// 取指失败时 IF 会送来占位指令，保留对应的异常码并抑制占位指令的 INE。
++// 非 PLV0 执行 CSR 访问、ERTN 或 TLB 指令时记录 IPE，由 WB 统一选择异常。
++wire         ipe = current_plv != 2'd0 && (inst_csrrd || csr_we || inst_ertn || is_tlb_op);
++wire [5:0]   extra_ecode = (|if_id_fetch_ecode) ? if_id_fetch_ecode :
++                            ipe ? `ECODE_IPE : 6'b0;
++wire [5:0]   id_ex_flags = {has_int, adef, 1'b0, inst_syscall, inst_break,
++                            !inst_valid && !(|if_id_fetch_ecode)};
++wire         id_exception = (|id_ex_flags) || (|extra_ecode);
+ wire         src_reg_is_rd = is_cond_branch | is_store | csr_we;
+ wire         src1_is_pc    = inst_jirl | inst_bl | inst_pcaddu12i;
+ wire         src2_is_imm   = inst_slli_w | inst_srli_w | inst_srai_w |
+@@ -244,7 +258,7 @@ wire [31:0]  jirl_offs = {{14{i16[15]}}, i16, 2'b0};
+ // 后续阶段控制：访存结果选择、存储使能、通用寄存器写使能
+ wire         res_from_mem = is_load,
+              mem_we = is_store,
+-             gr_we = inst_valid & ~is_store & ~is_cond_branch & ~inst_b &
++             gr_we = inst_valid & ~is_store & ~is_cond_branch & ~inst_b & ~is_tlb_op &
+                      ~inst_ertn & ~id_exception;
+ // 00：字节，01：半字，10：字；无符号标志仅对 load 有意义。
+ wire [1:0]   mem_size = (inst_ld_b | inst_ld_bu | inst_st_b) ? 2'b00 :
+@@ -288,16 +302,16 @@ wire use_rj = inst_add_w | inst_sub_w | inst_slt | inst_sltu |
+               inst_slti | inst_sltui | inst_andi | inst_ori | inst_xori |
+               inst_mul_w | inst_mulh_w | inst_mulh_wu |
+               inst_div_w | inst_mod_w | inst_div_wu | inst_mod_wu |
+-              is_load | is_store | inst_jirl | is_cond_branch | inst_csrxchg;
++              is_load | is_store | inst_jirl | is_cond_branch | inst_csrxchg | inst_invtlb;
+ wire use_rkd = inst_add_w | inst_sub_w | inst_slt | inst_sltu |
+                inst_nor | inst_and | inst_or | inst_xor |
+                inst_sll_w | inst_srl_w | inst_sra_w |
+                inst_mul_w | inst_mulh_w | inst_mulh_wu |
+                inst_div_w | inst_mod_w | inst_div_wu | inst_mod_wu |
+-               is_store | is_cond_branch | csr_we;
++               is_store | is_cond_branch | csr_we | inst_invtlb;
+ 
+ // load 和 CSR 读结果都到 WB 才可用，EX/MEM 中的这些指令需要阻塞。
+-// ALU 结果从 EX、EX/MEM 前递，WB 结果从写回端口前递；r0 恒为零。
++// 普通 ALU 结果可从 EX 前递，乘法结果进入 MEM 后前递，WB 则使用写回端口值。
+ // 存储数据和分支操作数也必须检查。
+ wire hazard_rj = use_rj && (rj != 5'd0) &&
+                  ((ex_pending_we  && ex_pending_dest  == rj) ||
+@@ -362,11 +376,12 @@ always @(posedge clk) begin
+         id_ex_load_unsigned <= load_unsigned;
+         id_ex_gr_we        <= gr_we;
+         id_ex_dest         <= dest;
+-        id_ex_ex_bus       <= {id_ex_flags, if_id_pc};
+-        id_ex_csr_bus      <= {inst_rdcntvh, inst_rdcntvl,
++        id_ex_ex_bus       <= {extra_ecode, id_ex_flags, if_id_pc};
++        // INVTLB 复用 CSR 总线。编号低 5 位传操作号，掩码和数据各传 rj、rk。
++        id_ex_csr_bus      <= {id_exception ? 5'b0 : tlb_op, inst_rdcntvh, inst_rdcntvl,
+                                csr_re, csr_we && !id_exception,
+                                inst_ertn && !id_exception, inst_syscall,
+-                               (inst_rdcntid ? 14'h0040 : inst[23:10]),
++                               (inst_invtlb ? {9'b0, rd} : inst_rdcntid ? `CSR_TID : inst[23:10]),
+                                (inst_csrwr ? 32'hffff_ffff : rj_value),
+                                rkd_value};
+     end
+diff --git a/myCPU/if_stage.v b/myCPU/if_stage.v
+index 20a266744137617bf4d7e2214db411e86a8bbe23..b9714001086991c15ef251e9f9bb35d2af96d59c 100644
+--- a/myCPU/if_stage.v
++++ b/myCPU/if_stage.v
+@@ -9,6 +9,11 @@ module if_stage (
+     input  wire        redirect_i,
+     input  wire [31:0] redirect_pc_i,
+ 
++    // next_pc 跟踪虚拟 PC，翻译得到的物理地址用于 SRAM 请求。
++    output wire [31:0] fetch_va,
++    input  wire [31:0] fetch_pa,
++    input  wire [5:0]  fetch_ecode,
++
+     // 地址阶段：只有 req && addr_ok 才表示这笔请求已被接收。
+     // 数据阶段：已接收请求至少下一拍才返回 data_ok，返回端没有反压。
+     output wire        inst_sram_req,
+@@ -23,7 +28,8 @@ module if_stage (
+ 
+     output reg         if_id_valid,
+     output reg  [31:0] if_id_pc,
+-    output reg  [31:0] if_id_inst
++    output reg  [31:0] if_id_inst,
++    output reg  [5:0]  if_id_fetch_ecode
+ );
+ 
+ reg [31:0] next_pc;          // 尚未发起请求的下一条指令地址
+@@ -33,28 +39,33 @@ reg        discard_pending;  // 冲刷不能撤销外部请求，只能丢弃其
+ reg        inst_buf_valid;
+ reg [31:0] inst_buf;
+ reg [31:0] inst_buf_pc;
++reg [5:0]  inst_buf_ecode;
+ 
+ // 已预留一个返回缓存，因此 ID 堵塞也可以接收唯一未完成请求的响应。
+ // 缓存占用或仍有未完成事务时不再请求，避免重复取指和覆盖返回数据。
+ wire fetch_slot_free = !fetch_pending && !inst_buf_valid;
+ wire fetch_adef = |next_pc[1:0];
++wire fetch_fault = fetch_adef || (|fetch_ecode);
++assign fetch_va = next_pc;
+ assign inst_sram_req   = resetn && !redirect_i && !br_stall &&
+-                         fetch_slot_free && !fetch_adef;
++                         fetch_slot_free && !fetch_fault;
+ assign inst_sram_wr    = 1'b0;
+ assign inst_sram_size  = 2'b10;  // 每条指令固定为 4 字节
+ assign inst_sram_wstrb = 4'b0;
+-assign inst_sram_addr  = next_pc;
++assign inst_sram_addr  = fetch_pa;
+ assign inst_sram_wdata = 32'b0;
+ 
+ wire addr_fire = inst_sram_req && inst_sram_addr_ok;
+ wire response = fetch_pending && inst_sram_data_ok;
+-// ADEF 不向 RAM 发请求；合成一个携带错误 PC 的流水项，由 ID 标记异常。
+-// 指令码置零，ADEF 优先于因此产生的 INE，最终 BADV/ERA 都能保存错误 PC。
+-wire local_adef = resetn && !redirect_i && !br_stall &&
+-                  fetch_slot_free && fetch_adef;
+-wire return_valid = (response && !discard_pending) || local_adef;
+-wire [31:0] return_pc = local_adef ? next_pc : fetch_pc;
+-wire [31:0] return_inst = local_adef ? 32'b0 : inst_sram_rdata;
++// 取指地址错误或翻译失败时，直接生成携带虚拟 PC 的异常项。
++// 它与普通指令共用 IF/ID 和返回缓存，并可被更早的重定向清除。
++wire local_fault = resetn && !redirect_i && !br_stall &&
++                   fetch_slot_free && fetch_fault;
++wire return_valid = (response && !discard_pending) || local_fault;
++wire [31:0] return_pc = local_fault ? next_pc : fetch_pc;
++wire [31:0] return_inst = local_fault ? 32'b0 : inst_sram_rdata;
++// PC 未对齐由 ID 根据 PC 生成 ADEF，优先于取指翻译异常。
++wire [5:0] return_ecode = (local_fault && !fetch_adef) ? fetch_ecode : 6'b0;
+ // ready_go 仅说明“已有可交给 ID 的指令”；还需 id_allow_in 才能交接。
+ // IF/ID 是 ID 当前使用的入口槽，因此 ID 阻塞时不能改写它。
+ wire ready_go = inst_buf_valid || return_valid;
+@@ -77,7 +88,7 @@ always @(posedge clk) begin
+             fetch_pending <= 1'b1;
+             fetch_pc <= next_pc;
+             next_pc <= next_pc + 32'd4;
+-        end else if (local_adef)
++        end else if (local_fault)
+             next_pc <= next_pc + 32'd4;
+ 
+         // 重定向优先。若旧数据同拍返回，直接丢弃，不必继续等待。
+@@ -89,7 +100,7 @@ always @(posedge clk) begin
+     end
+ end
+ 
+-// data_ok 没有反压：返回当拍若 ID 无法接收，必须保存指令和对应 PC。
++// data_ok 没有反压，ID 无法接收时缓存指令、虚拟 PC 和异常码。
+ // 先消费缓存，再允许下次请求，故不会发生缓存被第二个响应覆盖。
+ always @(posedge clk) begin
+     if (!resetn || redirect_i) begin
+@@ -101,6 +112,7 @@ always @(posedge clk) begin
+             if (if_to_id_valid) begin
+                 if_id_pc <= inst_buf_valid ? inst_buf_pc : return_pc;
+                 if_id_inst <= inst_buf_valid ? inst_buf : return_inst;
++                if_id_fetch_ecode <= inst_buf_valid ? inst_buf_ecode : return_ecode;
+             end
+         end
+         if (inst_buf_valid && id_allow_in)
+@@ -109,6 +121,7 @@ always @(posedge clk) begin
+             inst_buf_valid <= 1'b1;
+             inst_buf_pc <= return_pc;
+             inst_buf <= return_inst;
++            inst_buf_ecode <= return_ecode;
+         end
+     end
+ end
+diff --git a/myCPU/mem_stage.v b/myCPU/mem_stage.v
+index 6ae3fbf917ed3b7e7337125a337ad3f841d56dbc..42068c5285759b648acbc144d522f58b489fa177 100644
+--- a/myCPU/mem_stage.v
++++ b/myCPU/mem_stage.v
+@@ -1,3 +1,5 @@
++`include "csr_defs.vh"
++
+ // MEM：接收 EX 已完成地址握手的事务，等待数据响应，保存 MEM/WB。
+ // load 和 store 都必须等 data_ok；否则下一条 load 会错认 store 的响应。
+ module mem_stage (
+@@ -19,8 +21,8 @@ module mem_stage (
+     input  wire         ex_mem_load_unsigned,
+     input  wire         ex_mem_gr_we,
+     input  wire [4:0]   ex_mem_dest,
+-    input  wire [83:0]  ex_mem_csr_bus,
+-    input  wire [37:0]  ex_mem_ex_bus,
++    input  wire [`CSR_BUS_WD-1:0] ex_mem_csr_bus,
++    input  wire [`EX_BUS_WD-1:0] ex_mem_ex_bus,
+ 
+     // 当前 MEM 阶段 load/CSR 的写回意图，反馈给 ID 做相关检测。
+     output wire         mem_pending_we,
+@@ -47,8 +49,8 @@ module mem_stage (
+     output reg  [1:0]   mem_wb_addr_low,
+     output reg          mem_wb_gr_we,
+     output reg  [4:0]   mem_wb_dest,
+-    output reg  [83:0]  mem_wb_csr_bus,
+-    output reg  [37:0]  mem_wb_ex_bus
++    output reg  [`CSR_BUS_WD-1:0] mem_wb_csr_bus,
++    output reg  [`EX_BUS_WD-1:0] mem_wb_ex_bus
+ );
+ wire is_memory_access = ex_mem_res_from_mem || ex_mem_mem_we;
+ // EX 已经完成地址握手；MEM 不能把“地址已接受”误当成“访存已结束”。
+@@ -61,16 +63,16 @@ assign allow_in = !ex_mem_valid || ready_go;  // WB 总能接收，不会阻塞
+ // 对 load 采用同样的保守限制，保证数据事务不会被更老的异常取消。
+ // 旧访存仍占用 MEM 时也不接受新请求，数据端最多一笔未完成事务。
+ assign mem_req_block = ex_mem_valid &&
+-                       (is_memory_access || (|ex_mem_ex_bus[37:32]) ||
+-                        ex_mem_csr_bus[79]);
++                       (is_memory_access || (|ex_mem_ex_bus[`EX_BUS_WD-1:32]) ||
++                        ex_mem_csr_bus[`CSR_BUS_ERTN]);
+ // load 和 CSR 结果都在 WB 可用；不能把它们的 ALU 结果误当前递数据。
+ assign mem_pending_we   = resetn && !flush && ex_mem_valid && ex_mem_gr_we &&
+                           (ex_mem_res_from_mem || (|ex_mem_csr_bus[83:81])) &&
+                           (ex_mem_dest != 5'd0);
+ assign mem_pending_dest = ex_mem_dest;
+ 
+-// 当前指令位于 MEM 阶段时，普通运算指令的 ALU 结果已经稳定，
+-// 可以绕过寄存器堆，直接送回 ID 阶段解决数据相关。
++// ALU 结果已锁存在 EX/MEM，可直接前递给 ID。乘法的最早前递点在这里。
++// load 等待 data_ok，字节选择和符号扩展在 WB 完成后通过写回端口前递。
+ assign mem_forward_we   = resetn && !flush && ex_mem_valid && ex_mem_gr_we &&
+                           ready_go &&
+                           !ex_mem_res_from_mem && !(|ex_mem_csr_bus[83:81]) &&
+diff --git a/myCPU/mycpu_core.v b/myCPU/mycpu_core.v
+index 8674fba0f3a46d5af583597b3993e8970456a426..d828a06e3bedd3a3ea4b4fe9fc8250d9500034ab 100644
+--- a/myCPU/mycpu_core.v
++++ b/myCPU/mycpu_core.v
+@@ -1,6 +1,8 @@
+-// 五级流水线顶层：只声明连线并例化各阶段。
++// 五级流水线核心，组织各阶段、CSR/TLB 和类 SRAM 接口之间的连接。
+ // IF/ID、ID/EX、EX/MEM、MEM/WB 寄存器分别封装在 IF、ID、EX、MEM 内。
+ // ID 的分支结果反馈给 IF；WB 的写端口反馈给 ID 内部的寄存器堆。
++`include "csr_defs.vh"
++
+ module mycpu_core (
+     // 时钟与低有效复位
+     input  wire         clk,
+@@ -40,7 +42,7 @@ module mycpu_core (
+ );
+ 
+ // ID → IF：分支反馈和前端冻结控制。
+-// EX 的多周期除法通过 allow_in 冻结 ID/IF。
++// EX 的多周期访存、除法和下游反压通过 allow_in 传回 ID/IF。
+ // ready_go 仅用于各模块内部；顶层传递接收能力与有效位。
+ wire         id_allow_in;
+ wire         mem_allow_in;
+@@ -111,25 +113,32 @@ wire         rf_we;
+ wire [4:0]   rf_waddr;
+ wire [31:0]  rf_wdata;
+ 
+-// 特权指令控制随流水线传递；CSR 在 WB 读写，异常在 WB 精确提交。
+-// 总线布局：{rdcntvh, rdcntvl, csr_re, csr_we, ertn, syscall,
+-//            csr_num[13:0], wmask[31:0], wdata[31:0]}。
+-wire [83:0]  id_ex_csr_bus;
+-wire [83:0]  ex_mem_csr_bus;
+-wire [83:0]  mem_wb_csr_bus;
+-wire [37:0]  id_ex_ex_bus;
+-wire [37:0]  ex_mem_ex_bus;
+-wire [37:0]  mem_wb_ex_bus;
++// CSR/TLB 操作与异常随指令传到 WB 统一提交，总线布局见 csr_defs.vh。
++wire [`CSR_BUS_WD-1:0] id_ex_csr_bus, ex_mem_csr_bus, mem_wb_csr_bus;
++wire [`EX_BUS_WD-1:0] id_ex_ex_bus, ex_mem_ex_bus, mem_wb_ex_bus;
+ wire         has_int;
+-wire         csr_pending = (id_ex_valid && id_ex_csr_bus[80]) ||
+-                           (ex_mem_valid && ex_mem_csr_bus[80]) ||
+-                           (mem_wb_valid && mem_wb_csr_bus[80]);
++// CSR 写和 TLB 指令串行提交，年轻指令等到新映射及权限生效后再进入 EX。
++wire         csr_pending = (id_ex_valid && (id_ex_csr_bus[`CSR_BUS_WE] ||
++                                             (|id_ex_csr_bus[`CSR_BUS_SRCH:`CSR_BUS_INV]))) ||
++                           (ex_mem_valid && (ex_mem_csr_bus[`CSR_BUS_WE] ||
++                                              (|ex_mem_csr_bus[`CSR_BUS_SRCH:`CSR_BUS_INV]))) ||
++                           (mem_wb_valid && (mem_wb_csr_bus[`CSR_BUS_WE] ||
++                                              (|mem_wb_csr_bus[`CSR_BUS_SRCH:`CSR_BUS_INV])));
++// IF、EX 提供 VA，CSR 内的翻译逻辑返回 PA 和异常码，AXI 桥接收的是 PA。
++wire [1:0]   current_plv;
++wire [31:0]  fetch_va, fetch_pa, data_va, data_pa;
++wire [5:0]   fetch_ecode, if_id_fetch_ecode, data_ecode;
++wire         data_store;
+ wire         flush;
+ wire [31:0]  flush_pc;
+ 
+ // IF：PC、取指和 IF/ID 寄存器
+ if_stage u_if (
+-    // IF 内部锁存重定向并排空旧响应，异常优先于普通分支。
++    .fetch_va            (fetch_va),
++    .fetch_pa            (fetch_pa),
++    .fetch_ecode         (fetch_ecode),
++    .if_id_fetch_ecode   (if_id_fetch_ecode),
++    // WB 的异常、返回和重取指优先于 ID 的分支重定向。
+     .id_allow_in         (id_allow_in),
+     .br_stall            (br_stall),
+     .clk                 (clk),
+@@ -152,6 +161,8 @@ if_stage u_if (
+ 
+ // ID：译码、寄存器堆、分支判断和 ID/EX 寄存器
+ id_stage u_id (
++    .current_plv         (current_plv),
++    .if_id_fetch_ecode   (if_id_fetch_ecode),
+     .has_int             (has_int),
+     .csr_pending         (csr_pending),
+     .id_ex_ex_bus        (id_ex_ex_bus),
+@@ -198,6 +209,10 @@ id_stage u_id (
+ 
+ // EX：ALU、数据地址请求和 EX/MEM 寄存器
+ ex_stage u_ex (
++    .data_va             (data_va),
++    .data_store          (data_store),
++    .data_pa             (data_pa),
++    .data_ecode          (data_ecode),
+     .mem_allow_in        (mem_allow_in),
+     .mem_req_block       (mem_req_block),
+     .data_sram_req       (data_sram_req),
+@@ -288,6 +303,14 @@ mem_stage u_mem (
+ 
+ // WB：写回选择与调试输出
+ wb_stage u_wb (
++    .current_plv         (current_plv),
++    .fetch_va            (fetch_va),
++    .fetch_pa            (fetch_pa),
++    .fetch_ecode         (fetch_ecode),
++    .data_va             (data_va),
++    .data_store          (data_store),
++    .data_pa             (data_pa),
++    .data_ecode          (data_ecode),
+     .hw_int_in           (hw_int_in),
+     .has_int             (has_int),
+     .mem_wb_ex_bus       (mem_wb_ex_bus),
+diff --git a/myCPU/mycpu_top.v b/myCPU/mycpu_top.v
+index 01e9bd98cebe0a3c10cf86649c4d8615c362aaed..d004c4ad597d220439ce4a6b512647e3a80c1eae 100644
+--- a/myCPU/mycpu_top.v
++++ b/myCPU/mycpu_top.v
+@@ -1,4 +1,4 @@
+-// exp15 顶层：exp14 流水线核心 + 类 SRAM/AXI 转接桥。
++// exp19 顶层：含 MMU 的五级流水线核心 + exp16 的类 SRAM/AXI 转接桥。
+ // 官方 SoC 无外部硬件中断源，在核心端显式接零。
+ module mycpu_top (
+     input wire aclk,
+@@ -142,4 +142,4 @@ sram_axi_bridge u_bridge (
+     .bvalid(bvalid),
+     .bready(bready)
+ );
+-endmodule
+\ No newline at end of file
++endmodule
+diff --git a/myCPU/tlb.v b/myCPU/tlb.v
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba0fadb75d3f07476eaeab0dabf0efd1a981e9b7
+--- /dev/null
++++ b/myCPU/tlb.v
+@@ -0,0 +1,208 @@
++// 教材 §9.2 的双查找端口 TLB。每个表项包含公共字段及一对奇偶页。
++module tlb #(
++    parameter TLBNUM = 16
++) (
++    input  wire                       clk,
++
++    // 查找端口 0：pre-IF 取指。
++    input  wire [18:0]                s0_vppn,
++    input  wire                       s0_va_bit12,
++    input  wire [9:0]                 s0_asid,
++    output wire                       s0_found,
++    output wire [$clog2(TLBNUM)-1:0]  s0_index,
++    output wire [19:0]                s0_ppn,
++    output wire [5:0]                 s0_ps,
++    output wire [1:0]                 s0_plv,
++    output wire [1:0]                 s0_mat,
++    output wire                       s0_d,
++    output wire                       s0_v,
++
++    // 查找端口 1：数据访存、TLBSRCH 和 INVTLB。
++    input  wire [18:0]                s1_vppn,
++    input  wire                       s1_va_bit12,
++    input  wire [9:0]                 s1_asid,
++    output wire                       s1_found,
++    output wire [$clog2(TLBNUM)-1:0]  s1_index,
++    output wire [19:0]                s1_ppn,
++    output wire [5:0]                 s1_ps,
++    output wire [1:0]                 s1_plv,
++    output wire [1:0]                 s1_mat,
++    output wire                       s1_d,
++    output wire                       s1_v,
++
++    input  wire                       invtlb_valid,
++    input  wire [4:0]                 invtlb_op,
++
++    // TLBWR / TLBFILL 写端口，公共字段和奇偶页字段分别输入。
++    input  wire                       we,
++    input  wire [$clog2(TLBNUM)-1:0]  w_index,
++    input  wire                       w_e,
++    input  wire [18:0]                w_vppn,
++    input  wire [5:0]                 w_ps,
++    input  wire [9:0]                 w_asid,
++    input  wire                       w_g,
++    input  wire [19:0]                w_ppn0,
++    input  wire [1:0]                 w_plv0,
++    input  wire [1:0]                 w_mat0,
++    input  wire                       w_d0,
++    input  wire                       w_v0,
++    input  wire [19:0]                w_ppn1,
++    input  wire [1:0]                 w_plv1,
++    input  wire [1:0]                 w_mat1,
++    input  wire                       w_d1,
++    input  wire                       w_v1,
++
++    // TLBRD 按索引读整项，同时返回奇页和偶页。
++    input  wire [$clog2(TLBNUM)-1:0]  r_index,
++    output wire                       r_e,
++    output wire [18:0]                r_vppn,
++    output wire [5:0]                 r_ps,
++    output wire [9:0]                 r_asid,
++    output wire                       r_g,
++    output wire [19:0]                r_ppn0,
++    output wire [1:0]                 r_plv0,
++    output wire [1:0]                 r_mat0,
++    output wire                       r_d0,
++    output wire                       r_v0,
++    output wire [19:0]                r_ppn1,
++    output wire [1:0]                 r_plv1,
++    output wire [1:0]                 r_mat1,
++    output wire                       r_d1,
++    output wire                       r_v1,
++
++    // CPU 复位时清 E，避免上电后存在未经软件初始化的有效映射。
++    input  wire                       resetn
++);
++localparam INDEX_WD = $clog2(TLBNUM);
++localparam PS_4KB   = 6'd12;
++localparam PS_4MB   = 6'd21;
++
++reg [TLBNUM-1:0] tlb_e;
++reg [TLBNUM-1:0] tlb_ps4MB;
++reg [18:0] tlb_vppn [0:TLBNUM-1];
++reg [9:0]  tlb_asid [0:TLBNUM-1];
++reg        tlb_g    [0:TLBNUM-1];
++reg [19:0] tlb_ppn0 [0:TLBNUM-1];
++reg [1:0]  tlb_plv0 [0:TLBNUM-1];
++reg [1:0]  tlb_mat0 [0:TLBNUM-1];
++reg        tlb_d0   [0:TLBNUM-1];
++reg        tlb_v0   [0:TLBNUM-1];
++reg [19:0] tlb_ppn1 [0:TLBNUM-1];
++reg [1:0]  tlb_plv1 [0:TLBNUM-1];
++reg [1:0]  tlb_mat1 [0:TLBNUM-1];
++reg        tlb_d1   [0:TLBNUM-1];
++reg        tlb_v1   [0:TLBNUM-1];
++
++wire [TLBNUM-1:0] match0, match1, inv_match;
++wire [TLBNUM-1:0] select0, select1;
++
++genvar i;
++generate for (i = 0; i < TLBNUM; i = i + 1) begin : gen_match
++    // PS=21 时一项覆盖一对 2 MB 页。VPPN[18:9] 对应 VA[31:22]，
++    // VA[21] 用来选奇偶页。4 KB 页则比较完整 VPPN，用 VA[12] 选页。
++    wire vpn_match0 = (s0_vppn[18:9] == tlb_vppn[i][18:9]) &&
++                      (tlb_ps4MB[i] || (s0_vppn[8:0] == tlb_vppn[i][8:0]));
++    wire vpn_match1 = (s1_vppn[18:9] == tlb_vppn[i][18:9]) &&
++                      (tlb_ps4MB[i] || (s1_vppn[8:0] == tlb_vppn[i][8:0]));
++    wire asid_match0 = s0_asid == tlb_asid[i];
++    wire asid_match1 = s1_asid == tlb_asid[i];
++
++    // 查找只检查 E、VPPN 和 G/ASID。页内 V 由翻译逻辑另行判断。
++    assign match0[i] = tlb_e[i] && vpn_match0 && (tlb_g[i] || asid_match0);
++    assign match1[i] = tlb_e[i] && vpn_match1 && (tlb_g[i] || asid_match1);
++
++    // INVTLB 复用端口 1 的比较结果。所有满足条件的项同拍失效。
++    assign inv_match[i] = (invtlb_op == 5'd0 || invtlb_op == 5'd1) ||
++                          (invtlb_op == 5'd2 &&  tlb_g[i]) ||
++                          (invtlb_op == 5'd3 && !tlb_g[i]) ||
++                          (invtlb_op == 5'd4 && !tlb_g[i] && asid_match1) ||
++                          (invtlb_op == 5'd5 && !tlb_g[i] && asid_match1 && vpn_match1) ||
++                          (invtlb_op == 5'd6 && (tlb_g[i] || asid_match1) && vpn_match1);
++
++    // 多项匹配时保留原实现的行为，选最低索引。
++    if (i == 0) begin : gen_first
++        assign select0[i] = match0[i];
++        assign select1[i] = match1[i];
++    end else begin : gen_priority
++        assign select0[i] = match0[i] && !(|match0[i-1:0]);
++        assign select1[i] = match1[i] && !(|match1[i-1:0]);
++    end
++end endgenerate
++
++assign s0_found = |match0;
++assign s1_found = |match1;
++
++// 用独热选中信号直接选择页字段，索引编码和页字段选择可以并行进行。
++wire [INDEX_WD+27-1:0] s0_result [0:TLBNUM-1];
++wire [INDEX_WD+27-1:0] s1_result [0:TLBNUM-1];
++generate for (i = 0; i < TLBNUM; i = i + 1) begin : gen_select
++    localparam [INDEX_WD-1:0] INDEX = i;
++    wire [25:0] page0 = {tlb_ppn0[i], tlb_plv0[i], tlb_mat0[i], tlb_d0[i], tlb_v0[i]};
++    wire [25:0] page1 = {tlb_ppn1[i], tlb_plv1[i], tlb_mat1[i], tlb_d1[i], tlb_v1[i]};
++    wire odd0 = tlb_ps4MB[i] ? s0_vppn[8] : s0_va_bit12;
++    wire odd1 = tlb_ps4MB[i] ? s1_vppn[8] : s1_va_bit12;
++    assign s0_result[i] = {(INDEX_WD+27){select0[i]}} &
++                          {INDEX, tlb_ps4MB[i], (odd0 ? page1 : page0)};
++    assign s1_result[i] = {(INDEX_WD+27){select1[i]}} &
++                          {INDEX, tlb_ps4MB[i], (odd1 ? page1 : page0)};
++end endgenerate
++
++reg [INDEX_WD+27-1:0] s0_selected, s1_selected;
++integer n;
++always @(*) begin
++    s0_selected = 0;
++    s1_selected = 0;
++    for (n = 0; n < TLBNUM; n = n + 1) begin
++        s0_selected = s0_selected | s0_result[n];
++        s1_selected = s1_selected | s1_result[n];
++    end
++end
++
++wire s0_ps4MB, s1_ps4MB;
++assign {s0_index, s0_ps4MB, s0_ppn, s0_plv, s0_mat, s0_d, s0_v} = s0_selected;
++assign {s1_index, s1_ps4MB, s1_ppn, s1_plv, s1_mat, s1_d, s1_v} = s1_selected;
++assign s0_ps = s0_ps4MB ? PS_4MB : PS_4KB;
++assign s1_ps = s1_ps4MB ? PS_4MB : PS_4KB;
++
++// 按索引直接读整项。TLBRD 根据 r_e 决定是否向 CSR 回填这些字段。
++assign r_e    = tlb_e[r_index];
++assign r_vppn = tlb_vppn[r_index];
++assign r_ps   = tlb_ps4MB[r_index] ? PS_4MB : PS_4KB;
++assign r_asid = tlb_asid[r_index];
++assign r_g    = tlb_g[r_index];
++assign r_ppn0 = tlb_ppn0[r_index];
++assign r_plv0 = tlb_plv0[r_index];
++assign r_mat0 = tlb_mat0[r_index];
++assign r_d0   = tlb_d0[r_index];
++assign r_v0   = tlb_v0[r_index];
++assign r_ppn1 = tlb_ppn1[r_index];
++assign r_plv1 = tlb_plv1[r_index];
++assign r_mat1 = tlb_mat1[r_index];
++assign r_d1   = tlb_d1[r_index];
++assign r_v1   = tlb_v1[r_index];
++
++// E 与表项内容同拍写入。INVTLB 只清 E，页号与属性留在原位置。
++always @(posedge clk) begin
++    if (!resetn)
++        tlb_e <= {TLBNUM{1'b0}};
++    else if (we) begin
++        tlb_e[w_index]     <= w_e;
++        tlb_ps4MB[w_index] <= w_ps == PS_4MB;
++        tlb_vppn[w_index]  <= w_vppn;
++        tlb_asid[w_index]  <= w_asid;
++        tlb_g[w_index]     <= w_g;
++        tlb_ppn0[w_index] <= w_ppn0;
++        tlb_plv0[w_index] <= w_plv0;
++        tlb_mat0[w_index] <= w_mat0;
++        tlb_d0[w_index]   <= w_d0;
++        tlb_v0[w_index]   <= w_v0;
++        tlb_ppn1[w_index] <= w_ppn1;
++        tlb_plv1[w_index] <= w_plv1;
++        tlb_mat1[w_index] <= w_mat1;
++        tlb_d1[w_index]   <= w_d1;
++        tlb_v1[w_index]   <= w_v1;
++    end else if (invtlb_valid)
++        tlb_e <= tlb_e & ~inv_match;
++end
++
++endmodule
+diff --git a/myCPU/wb_stage.v b/myCPU/wb_stage.v
+index 833639ba44f80ca3c6737fb002685faa1c10dd9c..775bb1b5c62f3ae8c813a17f9f908b27c33fb8df 100644
+--- a/myCPU/wb_stage.v
++++ b/myCPU/wb_stage.v
+@@ -20,12 +20,20 @@ module wb_stage (
+     input  wire [1:0]   mem_wb_addr_low,
+     input  wire         mem_wb_gr_we,
+     input  wire [4:0]   mem_wb_dest,
+-    input  wire [83:0]  mem_wb_csr_bus,
+-    input  wire [37:0]  mem_wb_ex_bus,
++    input  wire [`CSR_BUS_WD-1:0] mem_wb_csr_bus,
++    input  wire [`EX_BUS_WD-1:0] mem_wb_ex_bus,
+ 
+-    // 在 WB 统一处理精确异常及返回，冲刷所有更年轻的指令。
++    // 异常、ERTN 和映射变更在 WB 重定向，并冲刷所有更年轻的指令。
+     output wire         flush,
+     output wire [31:0]  flush_pc,
++    output wire [1:0]   current_plv,
++    input  wire [31:0]  fetch_va,
++    output wire [31:0]  fetch_pa,
++    output wire [5:0]   fetch_ecode,
++    input  wire [31:0]  data_va,
++    input  wire         data_store,
++    output wire [31:0]  data_pa,
++    output wire [5:0]   data_ecode,
+ 
+     // 反馈给 ID 内部寄存器堆的写端口
+     output wire         rf_we,
+@@ -51,18 +59,32 @@ wire [31:0] ex_era;
+ wire [63:0] stable_counter;
+ wire        rdcntvh = mem_wb_csr_bus[83];
+ wire        rdcntvl = mem_wb_csr_bus[82];
++// 先检查旧异常标志中的中断和地址类异常，再选扩展异常码。
++wire [5:0]  extra_ecode = mem_wb_ex_bus[43:38];
+ wire [5:0]  wb_ecode = mem_wb_ex_bus[37] ? `ECODE_INT :
+                        mem_wb_ex_bus[36] ? `ECODE_ADE :
+                        mem_wb_ex_bus[35] ? `ECODE_ALE :
++                       (|extra_ecode)    ? extra_ecode :
+                        mem_wb_ex_bus[34] ? `ECODE_SYS :
+                        mem_wb_ex_bus[33] ? `ECODE_BRK : `ECODE_INE;
+ wire [8:0]  wb_esubcode = 9'b0;
+-wire        wb_ex = resetn && mem_wb_valid && (|mem_wb_ex_bus[37:32]);
++wire        wb_ex = resetn && mem_wb_valid && (|mem_wb_ex_bus[`EX_BUS_WD-1:32]);
+ wire        ertn_flush = resetn && mem_wb_valid && ertn && !wb_ex;
++// 触发重取指的 CSR/TLB 指令本身照常提交，flush 作用于后续指令。
++wire        commit = resetn && mem_wb_valid && !wb_ex && !ertn;
++wire        csr_commit = commit && csr_we;
++wire [4:0]  tlb_op = mem_wb_csr_bus[`CSR_BUS_SRCH:`CSR_BUS_INV] & {5{commit}};
++
++// 地址映射或 PLV 可能变化时，丢掉预取项，下一拍按新 CSR/TLB 从 PC+4 取指。
++// TLBSRCH 只修改 TLBIDX，不影响地址翻译。
++wire        refetch = (|tlb_op[3:0]) ||
++                      (csr_commit && (csr_num == `CSR_CRMD || csr_num == `CSR_ASID ||
++                                      csr_num == `CSR_DMW0 || csr_num == `CSR_DMW1));
+ 
+ assign {csr_re, csr_we, ertn, syscall, csr_num, csr_wmask, csr_wdata} = mem_wb_csr_bus[81:0];
+-assign flush = wb_ex || ertn_flush;
+-assign flush_pc = wb_ex ? ex_entry : ex_era;
++assign flush = wb_ex || ertn_flush || refetch;
++// 异常进入 CSR 给出的入口，ERTN 返回 ERA，映射变更则从下一条指令重新取指。
++assign flush_pc = wb_ex ? ex_entry : ertn_flush ? ex_era : mem_wb_pc + 32'd4;
+ 
+ // 读旧值、写新值和 GPR 写回发生在同一条指令的 WB 周期。
+ // 下一条 CSR 指令在下一拍读到更新后的状态，不需要 CSR 专用前递。
+@@ -74,7 +96,7 @@ csr u_csr (
+     .stable_counter(stable_counter),
+     .csr_num    (csr_num),
+     .csr_rdata  (csr_rdata),
+-    .csr_we     (resetn && mem_wb_valid && csr_we && !flush),
++    .csr_we     (csr_commit),
+     .csr_wmask  (csr_wmask),
+     .csr_wdata  (csr_wdata),
+     .wb_ex      (wb_ex),
+@@ -84,7 +106,14 @@ csr u_csr (
+     .wb_badv    (mem_wb_ex_bus[31:0]),
+     .ertn_flush (ertn_flush),
+     .ex_entry   (ex_entry),
+-    .ex_era     (ex_era)
++    .ex_era     (ex_era),
++    .tlb_op     (tlb_op),
++    .inv_op     (csr_num[4:0]),
++    .inv_asid   (csr_wmask[9:0]),
++    .inv_vppn   (csr_wdata[31:13]),
++    .current_plv(current_plv),
++    .fetch_va   (fetch_va), .fetch_pa(fetch_pa), .fetch_ecode(fetch_ecode),
++    .data_va    (data_va), .data_store(data_store), .data_pa(data_pa), .data_ecode(data_ecode)
+ );
+ 
+ // 同步 RAM 返回一个对齐的 32 位字，按原始地址低位取出 load 的有效部分。
+@@ -104,7 +133,7 @@ wire [31:0] load_result = (mem_wb_mem_size == 2'b00) ?
+ 
+ // 写使能必须同时满足“指令有效”和“需要写通用寄存器”
+ // WB 写回同时作为 ID 的相关检测依据；r0 和复位不产生写回。
+-assign rf_we    = resetn && !flush && mem_wb_gr_we && mem_wb_valid && (mem_wb_dest != 5'd0);
++assign rf_we    = commit && mem_wb_gr_we && (mem_wb_dest != 5'd0);
+ assign rf_waddr = mem_wb_dest;
+ // rdcntvl/h 读取的是独立的 64 位稳定计数器，不能走普通 ALU 结果通路。
+ assign rf_wdata = rdcntvh ? stable_counter[63:32] :
