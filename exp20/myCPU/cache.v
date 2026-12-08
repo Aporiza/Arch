@@ -172,18 +172,18 @@ wire [31:0] refill_data = (req_op && refill_word == req_word)
 
 genvar way, bank;
 generate for (way = 0; way < 2; way = way + 1) begin : ways
-    reg [20:0] tags [0:255];
-    reg [20:0] tag_out;
     reg        dirty_bits [0:255];
     wire install = refill_done && victim_way == way;
     wire [7:0] tag_addr = state == INIT ? init_index : install ? req_index : index;
-    always @(posedge clk) begin
-        if (state == INIT || install)
-            tags[tag_addr] <= state == INIT ? 21'b0 : {1'b1, req_tag};
-        else if (lookup_read)
-            tag_out <= tags[tag_addr];
-    end
-    assign tag_q[way] = tag_out;
+    wire tag_write = state == INIT || install;
+    cache_tag_ram u_tag_ram (
+        .clka  (clk),
+        .ena   (tag_write || lookup_read),
+        .wea   (tag_write),
+        .addra (tag_addr),
+        .dina  (state == INIT ? 21'b0 : {1'b1, req_tag}),
+        .douta (tag_q[way])
+    );
     always @(posedge clk) begin
         if (state == INIT)
             dirty_bits[init_index] <= 1'b0;
@@ -195,8 +195,6 @@ generate for (way = 0; way < 2; way = way + 1) begin : ways
     assign dirty[way] = dirty_bits[req_index];
 
     for (bank = 0; bank < 4; bank = bank + 1) begin : banks
-        reg [31:0] words [0:255];
-        reg [31:0] word_out;
         wire store = wb_valid && wb_way == way && wb_word == bank;
         wire fill  = refill_beat && victim_way == way && refill_word == bank;
         wire read_victim = state == MISS && victim_way == way;
@@ -204,15 +202,14 @@ generate for (way = 0; way < 2; way = way + 1) begin : ways
         wire [7:0] addr = store ? wb_index : (fill || read_victim) ? req_index : index;
         wire [3:0] enables = fill ? 4'b1111 : store ? wb_strb : 4'b0;
         wire [31:0] value = fill ? refill_data : wb_data;
-        integer lane;
-        always @(posedge clk) begin
-            for (lane = 0; lane < 4; lane = lane + 1)
-                if (enables[lane])
-                    words[addr][lane*8 +: 8] <= value[lane*8 +: 8];
-            if (read_victim || read_word)
-                word_out <= words[addr];
-        end
-        assign bank_q[way][bank*32 +: 32] = word_out;
+        cache_data_bank u_data_ram (
+            .clka  (clk),
+            .ena   ((|enables) || read_victim || read_word),
+            .wea   (enables),
+            .addra (addr),
+            .dina  (value),
+            .douta (bank_q[way][bank*32 +: 32])
+        );
     end
 end endgenerate
 endmodule
