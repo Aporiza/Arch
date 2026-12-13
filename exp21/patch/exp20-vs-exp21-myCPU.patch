@@ -1,0 +1,576 @@
+diff --git a/myCPU/addr_translate.v b/myCPU/addr_translate.v
+index 7a47f34828ad158b953757809f304751252e7fe5..d977c9499b835b6cc73a8a5427182c50dbf5056b 100644
+--- a/myCPU/addr_translate.v
++++ b/myCPU/addr_translate.v
+@@ -9,15 +9,18 @@ module addr_translate #(
+     input  wire        is_store,
+     input  wire        paging,
+     input  wire [1:0]  plv,
++    input  wire [1:0]  direct_mat,
+     input  wire [31:0] dmw0,
+     input  wire [31:0] dmw1,
+     input  wire        tlb_found,
+     input  wire [5:0]  tlb_ps,
+     input  wire [19:0] tlb_ppn,
+     input  wire [1:0]  tlb_plv,
++    input  wire [1:0]  tlb_mat,
+     input  wire        tlb_d,
+     input  wire        tlb_v,
+     output wire [31:0] pa,
++    output wire [1:0]  mat,
+     output wire [5:0]  ecode
+ );
+ // DMW 的 VSEG[31:29] 匹配 VA 段号，PLV0/PLV3 使能位控制对应级别是否可用。
+@@ -31,6 +34,10 @@ wire [31:0] page_pa = tlb_ps == 6'd21 ? {tlb_ppn[19:9], va[20:0]} :
+ assign pa = !paging  ? va :
+             dmw0_hit ? {dmw0[27:25], va[28:0]} :
+             dmw1_hit ? {dmw1[27:25], va[28:0]} : page_pa;
++// 访问属性和物理地址走同一个选择路径。
++assign mat = !paging  ? direct_mat :
++             dmw0_hit ? dmw0[5:4] :
++             dmw1_hit ? dmw1[5:4] : tlb_mat;
+ // 异常按未命中、页无效、特权级不符、写入未置脏页的顺序判断。
+ // ecode 为零时翻译成功，IF 和 EX 据此决定是否向 SRAM 发请求。
+ assign ecode = (!paging || dmw0_hit || dmw1_hit) ? 6'b0 :
+diff --git a/myCPU/cache.v b/myCPU/cache.v
+index 0ea652851f78a45dc676164f5be04978359bf379..194842360a858a243cde50208a4569571ff3cd53 100644
+--- a/myCPU/cache.v
++++ b/myCPU/cache.v
+@@ -1,9 +1,10 @@
+-// 实验 20：两路组相联 Cache。每路 256 组，每行 4 个 32 位字。
++// 两路组相联 Cache。每路 256 组，每行 4 个 32 位字。
+ module cache (
+     input  wire         clk,
+     input  wire         resetn,
+     input  wire         valid,
+     input  wire         op,
++    input  wire         uncached,  // exp21 取指端的非缓存读取
+     input  wire [7:0]   index,
+     input  wire [19:0]  tag,
+     input  wire [3:0]   offset,
+@@ -35,6 +36,7 @@ reg [7:0] init_index;
+ 
+ // Request Buffer 保留已握手的请求，直到命中或重填完成。
+ reg        req_op;
++reg        req_uncached;
+ reg [7:0]  req_index;
+ reg [19:0] req_tag;
+ reg [1:0]  req_word;
+@@ -60,7 +62,7 @@ wire [1:0]   dirty;
+ reg          lru [0:255];       // 两路均有效时，记录下次替换哪一路
+ wire hit0 = tag_q[0] == {1'b1, req_tag};
+ wire hit1 = tag_q[1] == {1'b1, req_tag};
+-wire hit  = hit0 || hit1;
++wire hit  = !req_uncached && (hit0 || hit1);
+ wire next_victim = !tag_q[0][20] ? 1'b0 :
+                    !tag_q[1][20] ? 1'b1 : lru[req_index];
+ 
+@@ -76,7 +78,7 @@ wire accept = valid && addr_ok;
+ wire hit_write = state == LOOKUP && hit && req_op;
+ wire refill_beat = state == REFILL && ret_valid;
+ wire refill_done = refill_beat && ret_last;
+-wire requested_beat = refill_beat && refill_word == req_word;
++wire requested_beat = refill_beat && (req_uncached || refill_word == req_word);
+ assign data_ok = resetn && ((state == LOOKUP && (hit || req_op)) ||
+                             (requested_beat && !req_op));
+ wire [127:0] hit_line = hit1 ? bank_q[1] : bank_q[0];
+@@ -89,8 +91,9 @@ assign wr_wstrb = 4'b1111;
+ assign wr_data  = bank_q[victim_way];
+ // 脏行写请求先被接收，或与读请求在同一拍被接收，然后才允许重填。
+ assign rd_req   = resetn && state == REPLACE && (!write_pending || wr_rdy);
+-assign rd_type  = 3'b100;
+-assign rd_addr  = {req_tag, req_index, 4'b0};
++// 非缓存取指复用 REPLACE/REFILL 的读通路，只请求一个字，不安装 Cache 行。
++assign rd_type  = req_uncached ? 3'b010 : 3'b100;
++assign rd_addr  = {req_tag, req_index, (req_uncached ? {req_word, 2'b0} : 4'b0)};
+ 
+ always @(posedge clk) begin
+     if (!resetn) begin
+@@ -102,6 +105,7 @@ always @(posedge clk) begin
+     end else begin
+         if (accept) begin
+             req_op    <= op;
++            req_uncached <= uncached && !op;
+             req_index <= index;
+             req_tag   <= tag;
+             req_word  <= offset[3:2];
+@@ -124,7 +128,9 @@ always @(posedge clk) begin
+             end
+             IDLE: if (accept) state <= LOOKUP;
+             LOOKUP: begin
+-                if (!hit) begin
++                if (req_uncached) begin
++                    state <= REPLACE;
++                end else if (!hit) begin
+                     victim_way   <= next_victim;
+                     victim_tag   <= tag_q[next_victim][19:0];
+                     victim_dirty <= tag_q[next_victim][20] && dirty[next_victim];
+@@ -160,7 +166,7 @@ always @(posedge clk) begin
+         lru[init_index] <= 1'b0;
+     else if (state == LOOKUP && hit)
+         lru[req_index] <= !hit1;
+-    else if (refill_done)
++    else if (refill_done && !req_uncached)
+         lru[req_index] <= !victim_way;
+ end
+ 
+@@ -173,7 +179,7 @@ wire [31:0] refill_data = (req_op && refill_word == req_word)
+ genvar way, bank;
+ generate for (way = 0; way < 2; way = way + 1) begin : ways
+     reg        dirty_bits [0:255];
+-    wire install = refill_done && victim_way == way;
++    wire install = refill_done && !req_uncached && victim_way == way;
+     wire [7:0] tag_addr = state == INIT ? init_index : install ? req_index : index;
+     wire tag_write = state == INIT || install;
+     cache_tag_ram u_tag_ram (
+@@ -196,7 +202,7 @@ generate for (way = 0; way < 2; way = way + 1) begin : ways
+ 
+     for (bank = 0; bank < 4; bank = bank + 1) begin : banks
+         wire store = wb_valid && wb_way == way && wb_word == bank;
+-        wire fill  = refill_beat && victim_way == way && refill_word == bank;
++        wire fill  = refill_beat && !req_uncached && victim_way == way && refill_word == bank;
+         wire read_victim = state == MISS && victim_way == way;
+         wire read_word = lookup_read && !op && offset[3:2] == bank;
+         wire [7:0] addr = store ? wb_index : (fill || read_victim) ? req_index : index;
+diff --git a/myCPU/cache_ram.v b/myCPU/cache_ram.v
+new file mode 100644
+index 0000000000000000000000000000000000000000..15518e8cc021b3ea518be3b5641c437b1aaad64f
+--- /dev/null
++++ b/myCPU/cache_ram.v
+@@ -0,0 +1,40 @@
++module cache_tag_ram (
++    input  wire        clka,
++    input  wire        ena,
++    input  wire        wea,
++    input  wire [7:0]  addra,
++    input  wire [20:0] dina,
++    output reg  [20:0] douta
++);
++(* ram_style = "block" *) reg [20:0] tag_mem [0:255];
++always @(posedge clka) begin
++    if (ena) begin
++        douta <= tag_mem[addra];
++        if (wea)
++            tag_mem[addra] <= dina;
++    end
++end
++endmodule
++
++module cache_data_bank (
++    input  wire        clka,
++    input  wire        ena,
++    input  wire [3:0]  wea,
++    input  wire [7:0]  addra,
++    input  wire [31:0] dina,
++    output reg  [31:0] douta
++);
++(* ram_style = "block" *) reg [31:0] data_mem [0:255];
++always @(posedge clka) begin
++    if (ena)
++        douta <= data_mem[addra];
++end
++
++genvar lane;
++generate for (lane = 0; lane < 4; lane = lane + 1) begin : gen_byte_write
++    always @(posedge clka) begin
++        if (ena && wea[lane])
++            data_mem[addra][lane*8 +: 8] <= dina[lane*8 +: 8];
++    end
++end endgenerate
++endmodule
+diff --git a/myCPU/csr.v b/myCPU/csr.v
+index 5a478857570b41e1a333a1c32058f008147eaf25..4acdef869d13d53eccd54921f820cd627323dabf 100644
+--- a/myCPU/csr.v
++++ b/myCPU/csr.v
+@@ -30,6 +30,7 @@ module csr (
+     output wire [1:0]  current_plv,
+     input  wire [31:0] fetch_va,
+     output wire [31:0] fetch_pa,
++    output wire [1:0]  fetch_mat,
+     output wire [5:0]  fetch_ecode,
+     input  wire [31:0] data_va,
+     input  wire        data_store,
+@@ -78,6 +79,7 @@ wire tlbsrch, tlbrd, tlbwr, tlbfill, invtlb;
+ assign {tlbsrch, tlbrd, tlbwr, tlbfill, invtlb} = tlb_op;
+ wire        s0_found, s1_found;
+ wire [3:0]  s1_index;
++wire [1:0]  s0_mat, s1_mat;
+ wire [19:0] s0_ppn, s1_ppn;
+ wire [5:0]  s0_ps, s1_ps;
+ wire [1:0]  s0_plv, s1_plv;
+@@ -115,7 +117,7 @@ tlb u_tlb (
+     .s0_ppn        (s0_ppn),
+     .s0_ps         (s0_ps),
+     .s0_plv        (s0_plv),
+-    .s0_mat        (),
++    .s0_mat        (s0_mat),
+     .s0_d          (),
+     .s0_v          (s0_v),
+ 
+@@ -127,7 +129,7 @@ tlb u_tlb (
+     .s1_ppn        (s1_ppn),
+     .s1_ps         (s1_ps),
+     .s1_plv        (s1_plv),
+-    .s1_mat        (),
++    .s1_mat        (s1_mat),
+     .s1_d          (s1_d),
+     .s1_v          (s1_v),
+ 
+@@ -173,16 +175,18 @@ tlb u_tlb (
+ 
+ addr_translate #(.FETCH(1)) u_fetch_translate (
+     .va(fetch_va), .is_store(1'b0), .paging(paging), .plv(crmd_plv),
++    .direct_mat(crmd_datf), .tlb_mat(s0_mat),
+     .dmw0(dmw0), .dmw1(dmw1), .tlb_found(s0_found), .tlb_ps(s0_ps),
+     .tlb_ppn(s0_ppn), .tlb_plv(s0_plv), .tlb_d(1'b0), .tlb_v(s0_v),
+-    .pa(fetch_pa), .ecode(fetch_ecode)
++    .pa(fetch_pa), .mat(fetch_mat), .ecode(fetch_ecode)
+ );
+ 
+ addr_translate u_data_translate (
+     .va(data_va), .is_store(data_store), .paging(paging), .plv(crmd_plv),
++    .direct_mat(crmd_datm), .tlb_mat(s1_mat),
+     .dmw0(dmw0), .dmw1(dmw1), .tlb_found(s1_found), .tlb_ps(s1_ps),
+     .tlb_ppn(s1_ppn), .tlb_plv(s1_plv), .tlb_d(s1_d), .tlb_v(s1_v),
+-    .pa(data_pa), .ecode(data_ecode)
++    .pa(data_pa), .mat(), .ecode(data_ecode)
+ );
+ 
+ reg [12:0] ecfg_lie;
+diff --git a/myCPU/mycpu_core.v b/myCPU/mycpu_core.v
+index d828a06e3bedd3a3ea4b4fe9fc8250d9500034ab..29670f29779bcbf41851539648c78cedeb18f91b 100644
+--- a/myCPU/mycpu_core.v
++++ b/myCPU/mycpu_core.v
+@@ -19,6 +19,8 @@ module mycpu_core (
+     input  wire         inst_sram_addr_ok,
+     input  wire         inst_sram_data_ok,
+     output wire [31:0]  inst_sram_addr,
++    output wire [11:0]  inst_page_offset,
++    output wire         inst_uncached,
+     output wire [31:0]  inst_sram_wdata,
+     input  wire [31:0]  inst_sram_rdata,
+ 
+@@ -127,8 +129,12 @@ wire         csr_pending = (id_ex_valid && (id_ex_csr_bus[`CSR_BUS_WE] ||
+ // IF、EX 提供 VA，CSR 内的翻译逻辑返回 PA 和异常码，AXI 桥接收的是 PA。
+ wire [1:0]   current_plv;
+ wire [31:0]  fetch_va, fetch_pa, data_va, data_pa;
++wire [1:0]   fetch_mat;
+ wire [5:0]   fetch_ecode, if_id_fetch_ecode, data_ecode;
+ wire         data_store;
++// 4 KiB 页内的组索引和行内偏移在翻译前后相同，和物理 Tag 并行送给 ICache。
++assign inst_page_offset = fetch_va[11:0];
++assign inst_uncached = fetch_mat != 2'b01;
+ wire         flush;
+ wire [31:0]  flush_pc;
+ 
+@@ -306,6 +312,7 @@ wb_stage u_wb (
+     .current_plv         (current_plv),
+     .fetch_va            (fetch_va),
+     .fetch_pa            (fetch_pa),
++    .fetch_mat           (fetch_mat),
+     .fetch_ecode         (fetch_ecode),
+     .data_va             (data_va),
+     .data_store          (data_store),
+diff --git a/myCPU/mycpu_top.v b/myCPU/mycpu_top.v
+index d004c4ad597d220439ce4a6b512647e3a80c1eae..0311dc6ccd2c056be9abee65d554d5c5dde5b71d 100644
+--- a/myCPU/mycpu_top.v
++++ b/myCPU/mycpu_top.v
+@@ -1,4 +1,4 @@
+-// exp19 顶层：含 MMU 的五级流水线核心 + exp16 的类 SRAM/AXI 转接桥。
++// exp21 顶层：五级流水线核心、ICache 和支持突发传输的 AXI 转接桥。
+ // 官方 SoC 无外部硬件中断源，在核心端显式接零。
+ module mycpu_top (
+     input wire aclk,
+@@ -45,14 +45,20 @@ module mycpu_top (
+     output wire [31:0] debug_wb_rf_wdata
+ );
+ wire inst_sram_req;
+-wire inst_sram_wr;
+-wire [1:0] inst_sram_size;
+-wire [3:0] inst_sram_wstrb;
+ wire inst_sram_addr_ok;
+ wire inst_sram_data_ok;
+ wire [31:0] inst_sram_addr;
+-wire [31:0] inst_sram_wdata;
+ wire [31:0] inst_sram_rdata;
++wire [11:0] inst_page_offset;
++wire inst_uncached;
++wire inst_rd_req, inst_rd_rdy, inst_ret_valid, inst_ret_last;
++wire [2:0] inst_rd_type;
++wire [31:0] inst_rd_addr, inst_ret_data;
++wire inst_wr_req, inst_wr_rdy;
++wire [2:0] inst_wr_type;
++wire [31:0] inst_wr_addr;
++wire [3:0] inst_wr_wstrb;
++wire [127:0] inst_wr_data;
+ wire data_sram_req;
+ wire data_sram_wr;
+ wire [1:0] data_sram_size;
+@@ -65,14 +71,16 @@ wire [31:0] data_sram_rdata;
+ mycpu_core u_core (
+     .clk(aclk), .resetn(aresetn), .hw_int_in(8'b0),
+     .inst_sram_req(inst_sram_req),
+-    .inst_sram_wr(inst_sram_wr),
+-    .inst_sram_size(inst_sram_size),
+-    .inst_sram_wstrb(inst_sram_wstrb),
++    .inst_sram_wr(),
++    .inst_sram_size(),
++    .inst_sram_wstrb(),
+     .inst_sram_addr_ok(inst_sram_addr_ok),
+     .inst_sram_data_ok(inst_sram_data_ok),
+     .inst_sram_addr(inst_sram_addr),
+-    .inst_sram_wdata(inst_sram_wdata),
++    .inst_sram_wdata(),
+     .inst_sram_rdata(inst_sram_rdata),
++    .inst_page_offset(inst_page_offset),
++    .inst_uncached(inst_uncached),
+     .data_sram_req(data_sram_req),
+     .data_sram_wr(data_sram_wr),
+     .data_sram_size(data_sram_size),
+@@ -85,17 +93,27 @@ mycpu_core u_core (
+     .debug_wb_pc(debug_wb_pc), .debug_wb_rf_we(debug_wb_rf_we),
+     .debug_wb_rf_wnum(debug_wb_rf_wnum), .debug_wb_rf_wdata(debug_wb_rf_wdata)
+ );
++// IF 先握手送入地址，Cache 再通过 data_ok 返回命中的字或总线回填的目标字。
++cache u_icache (
++    .clk(aclk), .resetn(aresetn),
++    .valid(inst_sram_req), .op(1'b0), .uncached(inst_uncached),
++    .index(inst_page_offset[11:4]), .tag(inst_sram_addr[31:12]),
++    .offset(inst_page_offset[3:0]), .wstrb(4'b0), .wdata(32'b0),
++    .addr_ok(inst_sram_addr_ok), .data_ok(inst_sram_data_ok), .rdata(inst_sram_rdata),
++    .rd_req(inst_rd_req), .rd_type(inst_rd_type), .rd_addr(inst_rd_addr),
++    .rd_rdy(inst_rd_rdy), .ret_valid(inst_ret_valid), .ret_last(inst_ret_last),
++    .ret_data(inst_ret_data),
++    .wr_req(inst_wr_req), .wr_type(inst_wr_type), .wr_addr(inst_wr_addr),
++    .wr_wstrb(inst_wr_wstrb), .wr_data(inst_wr_data), .wr_rdy(inst_wr_rdy)
++);
++
+ sram_axi_bridge u_bridge (
+     .aclk(aclk), .aresetn(aresetn),
+-    .inst_sram_req(inst_sram_req),
+-    .inst_sram_wr(inst_sram_wr),
+-    .inst_sram_size(inst_sram_size),
+-    .inst_sram_wstrb(inst_sram_wstrb),
+-    .inst_sram_addr_ok(inst_sram_addr_ok),
+-    .inst_sram_data_ok(inst_sram_data_ok),
+-    .inst_sram_addr(inst_sram_addr),
+-    .inst_sram_wdata(inst_sram_wdata),
+-    .inst_sram_rdata(inst_sram_rdata),
++    .inst_rd_req(inst_rd_req), .inst_rd_type(inst_rd_type), .inst_rd_addr(inst_rd_addr),
++    .inst_rd_rdy(inst_rd_rdy), .inst_ret_valid(inst_ret_valid),
++    .inst_ret_last(inst_ret_last), .inst_ret_data(inst_ret_data),
++    .inst_wr_req(inst_wr_req), .inst_wr_type(inst_wr_type), .inst_wr_addr(inst_wr_addr),
++    .inst_wr_wstrb(inst_wr_wstrb), .inst_wr_data(inst_wr_data), .inst_wr_rdy(inst_wr_rdy),
+     .data_sram_req(data_sram_req),
+     .data_sram_wr(data_sram_wr),
+     .data_sram_size(data_sram_size),
+diff --git a/myCPU/sram_axi_bridge.v b/myCPU/sram_axi_bridge.v
+index aab7c6cf362ebd9fdf21054d958f7f49e99a78e8..286ac2c160d6cfb6bad76a664cd9f9054f30189f 100644
+--- a/myCPU/sram_axi_bridge.v
++++ b/myCPU/sram_axi_bridge.v
+@@ -1,20 +1,21 @@
+-// 实验 15：两个类 SRAM 从端口合并为一个 AXI 主端口。
+-// 保守实现：全桥最多一笔未完成事务，数据端优先。读写不并发，
+-// 因此写响应 B 返回前不会发出任何读请求，也不做写到读前递。
+-// addr_ok 表示请求已进入桥内寄存器，不是外部 AXI 地址已经握手。
+-// CPU 在此后可以撤销/改变 req，桥仍负责完成原事务。
++// exp21：ICache 下游接口和类 SRAM 数据口共用一个 AXI 主端口。
++// 全桥至多一笔未完成事务，数据端优先。写事务等到 B 握手才释放总线。
+ module sram_axi_bridge (
+     input wire aclk,
+     input wire aresetn,
+-    input wire inst_sram_req,
+-    input wire inst_sram_wr,
+-    input wire [1:0] inst_sram_size,
+-    input wire [3:0] inst_sram_wstrb,
+-    input wire [31:0] inst_sram_addr,
+-    input wire [31:0] inst_sram_wdata,
+-    output wire inst_sram_addr_ok,
+-    output wire inst_sram_data_ok,
+-    output wire [31:0] inst_sram_rdata,
++    input wire inst_rd_req,
++    input wire [2:0] inst_rd_type,
++    input wire [31:0] inst_rd_addr,
++    output wire inst_rd_rdy,
++    output wire inst_ret_valid,
++    output wire inst_ret_last,
++    output wire [31:0] inst_ret_data,
++    input wire inst_wr_req,
++    input wire [2:0] inst_wr_type,
++    input wire [31:0] inst_wr_addr,
++    input wire [3:0] inst_wr_wstrb,
++    input wire [127:0] inst_wr_data,
++    output wire inst_wr_rdy,
+     input wire data_sram_req,
+     input wire data_sram_wr,
+     input wire [1:0] data_sram_size,
+@@ -67,75 +68,84 @@ localparam IDLE = 3'd0, READ_ADDR = 3'd1, READ_DATA = 3'd2,
+ reg [2:0] state;
+ reg owner_data;
+ reg [31:0] addr_buf;
+-reg [1:0] size_buf;
+-reg [31:0] wdata_buf;
++reg [2:0] type_buf;
++reg [127:0] wdata_buf;
+ reg [3:0] wstrb_buf;
++reg [1:0] write_beat;
+ reg [31:0] rdata_buf;
+ reg aw_pending, w_pending;
+ 
+-// 请求在本地握手的上升沿被锁存。未选中的端口可以取消请求。
+-// 本 CPU 的取指端只读；inst_sram_wr=1 的请求不接受。
+-assign data_sram_addr_ok = aresetn && state == IDLE;
+-assign inst_sram_addr_ok = aresetn && state == IDLE &&
+-                           !data_sram_req && !inst_sram_wr;
++// 接收本地握手后锁存地址和事务类型。Cache 脏行写回优先于它的后续读重填。
++wire idle = aresetn && state == IDLE;
++assign data_sram_addr_ok = idle;
++assign inst_wr_rdy = idle && !data_sram_req;
++assign inst_rd_rdy = inst_wr_rdy && !inst_wr_req;
+ wire take_data = data_sram_req && data_sram_addr_ok;
+-wire take_inst = inst_sram_req && inst_sram_addr_ok;
+-assign inst_sram_data_ok = aresetn && state == RESPOND && !owner_data;
++wire take_inst_write = inst_wr_req && inst_wr_rdy;
++wire take_inst_read = inst_rd_req && inst_rd_rdy;
++wire read_beat = rvalid && rready && rid == arid;
++assign inst_ret_valid = read_beat && !owner_data;
++assign inst_ret_last = inst_ret_valid && rlast;
++assign inst_ret_data = rdata;
+ assign data_sram_data_ok = aresetn && state == RESPOND && owner_data;
+-assign inst_sram_rdata = rdata_buf;
+ assign data_sram_rdata = rdata_buf;
+ 
+-// 单拍 INCR 事务。AXI3 风格端口与官方 soc_axi 一致。
+-assign arid = owner_data ? 4'd1 : 4'd0;
++// 教材 Cache 接口的 type=100 表示 16 字节行，对应四拍、每拍四字节的 INCR。
++// 其余类型直接编码单拍访问的字节数，非缓存取指和数据口都使用单拍事务。
++wire line_access = type_buf == 3'b100;
++wire [3:0] transaction_id = owner_data ? 4'd1 : 4'd0;
++assign arid = transaction_id;
+ assign araddr = addr_buf;
+-assign arsize = {1'b0, size_buf};
+-assign arlen = 8'd0;
++assign arsize = line_access ? 3'd2 : type_buf;
++assign arlen = line_access ? 8'd3 : 8'd0;
+ assign arburst = 2'b01;
+ assign arlock = 2'b00;
+ assign arcache = 4'b0;
+ assign arprot = 3'b0;
+ assign arvalid = aresetn && state == READ_ADDR;
+ assign rready = aresetn && state == READ_DATA;
+-assign awid = 4'd1;
++assign awid = transaction_id;
+ assign awaddr = addr_buf;
+-assign awsize = {1'b0, size_buf};
+-assign awlen = 8'd0;
++assign awsize = arsize;
++assign awlen = arlen;
+ assign awburst = 2'b01;
+ assign awlock = 2'b00;
+ assign awcache = 4'b0;
+ assign awprot = 3'b0;
+ assign awvalid = aresetn && state == WRITE_SEND && aw_pending;
+-assign wid = 4'd1;
+-assign wdata = wdata_buf;
++assign wid = transaction_id;
++assign wdata = wdata_buf[write_beat*32 +: 32];
+ assign wstrb = wstrb_buf;
+-assign wlast = 1'b1;
++assign wlast = !line_access || write_beat == 2'd3;
+ assign wvalid = aresetn && state == WRITE_SEND && w_pending;
+ assign bready = aresetn && state == WRITE_RESP;
+ 
+-// valid 不依赖 ready 的组合输入，ready 不依赖 valid 的组合输入。
+-// AW/W 同时发起，各自握手后各自撤销；支持 AW 先到、W 先到及同拍。
+-// R 数据先缓存，下一拍才给 CPU 一个 data_ok，避免组合返回路径。
+-// 按教材表 8.4，当前实验不处理 rresp/bresp 总线错误。
++// AW 与 W 独立握手。W 的拍计数只在有效握手时推进，反压时保持数据稳定。
++// Cache 逐拍接收 R 通道，数据口沿用寄存后的 data_ok。
+ always @(posedge aclk) begin
+     if (!aresetn) begin
+         state <= IDLE;
+         owner_data <= 1'b0;
+         addr_buf <= 32'b0;
+-        size_buf <= 2'b0;
+-        wdata_buf <= 32'b0;
++        type_buf <= 3'b0;
++        wdata_buf <= 128'b0;
+         wstrb_buf <= 4'b0;
++        write_beat <= 2'b0;
+         rdata_buf <= 32'b0;
+         aw_pending <= 1'b0;
+         w_pending <= 1'b0;
+     end else begin
+         case (state)
+-            IDLE: if (take_data || take_inst) begin
++            IDLE: if (take_data || take_inst_write || take_inst_read) begin
+                 owner_data <= take_data;
+-                addr_buf <= take_data ? data_sram_addr : inst_sram_addr;
+-                size_buf <= take_data ? data_sram_size : inst_sram_size;
+-                if (take_data && data_sram_wr) begin
+-                    wdata_buf <= data_sram_wdata;
+-                    wstrb_buf <= data_sram_wstrb;
++                addr_buf <= take_data ? data_sram_addr :
++                            take_inst_write ? inst_wr_addr : inst_rd_addr;
++                type_buf <= take_data ? {1'b0, data_sram_size} :
++                            take_inst_write ? inst_wr_type : inst_rd_type;
++                if ((take_data && data_sram_wr) || take_inst_write) begin
++                    wdata_buf <= take_data ? {96'b0, data_sram_wdata} : inst_wr_data;
++                    wstrb_buf <= take_data ? data_sram_wstrb : inst_wr_wstrb;
++                    write_beat <= 2'b0;
+                     aw_pending <= 1'b1;
+                     w_pending <= 1'b1;
+                     state <= WRITE_SEND;
+@@ -144,19 +154,24 @@ always @(posedge aclk) begin
+             end
+             READ_ADDR: if (arvalid && arready)
+                 state <= READ_DATA;
+-            READ_DATA: if (rvalid && rready && rlast && rid == arid) begin
++            READ_DATA: if (read_beat && rlast) begin
+                 rdata_buf <= rdata;
+-                state <= RESPOND;
++                state <= owner_data ? RESPOND : IDLE;
+             end
+             WRITE_SEND: begin
+                 if (awvalid && awready) aw_pending <= 1'b0;
+-                if (wvalid && wready) w_pending <= 1'b0;
+-                if ((!aw_pending || awready) && (!w_pending || wready))
++                if (wvalid && wready) begin
++                    if (wlast)
++                        w_pending <= 1'b0;
++                    else
++                        write_beat <= write_beat + 1'b1;
++                end
++                if ((!aw_pending || awready) && (!w_pending || (wready && wlast)))
+                     state <= WRITE_RESP;
+             end
+-            WRITE_RESP: if (bvalid && bready && bid == 4'd1) begin
++            WRITE_RESP: if (bvalid && bready && bid == transaction_id) begin
+                 rdata_buf <= 32'b0;
+-                state <= RESPOND;
++                state <= owner_data ? RESPOND : IDLE;
+             end
+             RESPOND: state <= IDLE;
+             default: state <= IDLE;
+diff --git a/myCPU/wb_stage.v b/myCPU/wb_stage.v
+index 775bb1b5c62f3ae8c813a17f9f908b27c33fb8df..1308508c65da01eaa07183bb74cc52647a5a0a16 100644
+--- a/myCPU/wb_stage.v
++++ b/myCPU/wb_stage.v
+@@ -29,6 +29,7 @@ module wb_stage (
+     output wire [1:0]   current_plv,
+     input  wire [31:0]  fetch_va,
+     output wire [31:0]  fetch_pa,
++    output wire [1:0]   fetch_mat,
+     output wire [5:0]   fetch_ecode,
+     input  wire [31:0]  data_va,
+     input  wire         data_store,
+@@ -112,7 +113,8 @@ csr u_csr (
+     .inv_asid   (csr_wmask[9:0]),
+     .inv_vppn   (csr_wdata[31:13]),
+     .current_plv(current_plv),
+-    .fetch_va   (fetch_va), .fetch_pa(fetch_pa), .fetch_ecode(fetch_ecode),
++    .fetch_va   (fetch_va), .fetch_pa(fetch_pa), .fetch_mat(fetch_mat),
++    .fetch_ecode(fetch_ecode),
+     .data_va    (data_va), .data_store(data_store), .data_pa(data_pa), .data_ecode(data_ecode)
+ );
+ 
