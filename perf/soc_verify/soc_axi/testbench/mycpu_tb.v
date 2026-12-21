@@ -34,7 +34,7 @@ THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // Performance benchmark & 7-seg display mode when test.meta is "perf"
 // (override via xsim -testplusarg PERF_BENCH=<id> -testplusarg PERF_DISPLAY=0|1):
-`define PERF_SIM_BENCH   0  // 0: CoreMark, 1: Dhrystone 2.1
+`define PERF_SIM_BENCH   1  // 0: CoreMark, 1: Dhrystone 2.1
 `define PERF_SIM_DISPLAY 0  // 0: absolute score (switch[7]=1), 1: /MHz (switch[7]=0)
 
 `define TRACE_REF_FILE "../../../../../../../../gettrace/golden_trace.txt"
