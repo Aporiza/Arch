@@ -28,6 +28,7 @@ module mycpu_core (
     // 数据端一次只挂起一笔事务，store 也必须收到 data_ok 才离开 MEM。
     output wire         data_sram_req,
     output wire         data_sram_wr,
+    output wire         data_uncached,
     output wire [1:0]   data_sram_size,
     output wire [3:0]   data_sram_wstrb,
     input  wire         data_sram_addr_ok,
@@ -129,7 +130,7 @@ wire         csr_pending = (id_ex_valid && (id_ex_csr_bus[`CSR_BUS_WE] ||
 // IF、EX 提供 VA，CSR 内的翻译逻辑返回 PA 和异常码，AXI 桥接收的是 PA。
 wire [1:0]   current_plv;
 wire [31:0]  fetch_va, fetch_pa, data_va, data_pa;
-wire [1:0]   fetch_mat;
+wire [1:0]   fetch_mat, data_mat;
 wire [5:0]   fetch_ecode, if_id_fetch_ecode, data_ecode;
 wire         data_store;
 // 4 KiB 页内的组索引和行内偏移在翻译前后相同，和物理 Tag 并行送给 ICache。
@@ -218,11 +219,13 @@ ex_stage u_ex (
     .data_va             (data_va),
     .data_store          (data_store),
     .data_pa             (data_pa),
+    .data_mat            (data_mat),
     .data_ecode          (data_ecode),
     .mem_allow_in        (mem_allow_in),
     .mem_req_block       (mem_req_block),
     .data_sram_req       (data_sram_req),
     .data_sram_wr        (data_sram_wr),
+    .data_uncached       (data_uncached),
     .data_sram_size      (data_sram_size),
     .data_sram_wstrb     (data_sram_wstrb),
     .data_sram_addr      (data_sram_addr),
@@ -317,6 +320,7 @@ wb_stage u_wb (
     .data_va             (data_va),
     .data_store          (data_store),
     .data_pa             (data_pa),
+    .data_mat            (data_mat),
     .data_ecode          (data_ecode),
     .hw_int_in           (hw_int_in),
     .has_int             (has_int),

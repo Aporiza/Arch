@@ -1,4 +1,4 @@
-// exp21 顶层：五级流水线核心、ICache 和支持突发传输的 AXI 转接桥。
+// exp22 顶层：五级流水线核心、分离的 ICache/DCache 和 AXI 转接桥。
 // 官方 SoC 无外部硬件中断源，在核心端显式接零。
 module mycpu_top (
     input wire aclk,
@@ -54,11 +54,15 @@ wire inst_uncached;
 wire inst_rd_req, inst_rd_rdy, inst_ret_valid, inst_ret_last;
 wire [2:0] inst_rd_type;
 wire [31:0] inst_rd_addr, inst_ret_data;
-wire inst_wr_req, inst_wr_rdy;
-wire [2:0] inst_wr_type;
-wire [31:0] inst_wr_addr;
-wire [3:0] inst_wr_wstrb;
-wire [127:0] inst_wr_data;
+wire data_uncached;
+wire data_rd_req, data_rd_rdy, data_ret_valid, data_ret_last;
+wire [2:0] data_rd_type;
+wire [31:0] data_rd_addr, data_ret_data;
+wire data_wr_req, data_wr_rdy;
+wire [2:0] data_wr_type;
+wire [31:0] data_wr_addr;
+wire [3:0] data_wr_wstrb;
+wire [127:0] data_wr_data;
 wire data_sram_req;
 wire data_sram_wr;
 wire [1:0] data_sram_size;
@@ -81,6 +85,7 @@ mycpu_core u_core (
     .inst_sram_rdata(inst_sram_rdata),
     .inst_page_offset(inst_page_offset),
     .inst_uncached(inst_uncached),
+    .data_uncached(data_uncached),
     .data_sram_req(data_sram_req),
     .data_sram_wr(data_sram_wr),
     .data_sram_size(data_sram_size),
@@ -96,15 +101,27 @@ mycpu_core u_core (
 // IF 先握手送入地址，Cache 再通过 data_ok 返回命中的字或总线回填的目标字。
 cache u_icache (
     .clk(aclk), .resetn(aresetn),
-    .valid(inst_sram_req), .op(1'b0), .uncached(inst_uncached),
+    .valid(inst_sram_req), .op(1'b0), .uncached(inst_uncached), .size(2'b10),
     .index(inst_page_offset[11:4]), .tag(inst_sram_addr[31:12]),
     .offset(inst_page_offset[3:0]), .wstrb(4'b0), .wdata(32'b0),
     .addr_ok(inst_sram_addr_ok), .data_ok(inst_sram_data_ok), .rdata(inst_sram_rdata),
     .rd_req(inst_rd_req), .rd_type(inst_rd_type), .rd_addr(inst_rd_addr),
     .rd_rdy(inst_rd_rdy), .ret_valid(inst_ret_valid), .ret_last(inst_ret_last),
     .ret_data(inst_ret_data),
-    .wr_req(inst_wr_req), .wr_type(inst_wr_type), .wr_addr(inst_wr_addr),
-    .wr_wstrb(inst_wr_wstrb), .wr_data(inst_wr_data), .wr_rdy(inst_wr_rdy)
+    .wr_req(), .wr_type(), .wr_addr(), .wr_wstrb(), .wr_data(), .wr_rdy(1'b1)
+);
+
+cache u_dcache (
+    .clk(aclk), .resetn(aresetn),
+    .valid(data_sram_req), .op(data_sram_wr), .uncached(data_uncached), .size(data_sram_size),
+    .index(data_sram_addr[11:4]), .tag(data_sram_addr[31:12]),
+    .offset(data_sram_addr[3:0]), .wstrb(data_sram_wstrb), .wdata(data_sram_wdata),
+    .addr_ok(data_sram_addr_ok), .data_ok(data_sram_data_ok), .rdata(data_sram_rdata),
+    .rd_req(data_rd_req), .rd_type(data_rd_type), .rd_addr(data_rd_addr),
+    .rd_rdy(data_rd_rdy), .ret_valid(data_ret_valid), .ret_last(data_ret_last),
+    .ret_data(data_ret_data),
+    .wr_req(data_wr_req), .wr_type(data_wr_type), .wr_addr(data_wr_addr),
+    .wr_wstrb(data_wr_wstrb), .wr_data(data_wr_data), .wr_rdy(data_wr_rdy)
 );
 
 sram_axi_bridge u_bridge (
@@ -112,17 +129,11 @@ sram_axi_bridge u_bridge (
     .inst_rd_req(inst_rd_req), .inst_rd_type(inst_rd_type), .inst_rd_addr(inst_rd_addr),
     .inst_rd_rdy(inst_rd_rdy), .inst_ret_valid(inst_ret_valid),
     .inst_ret_last(inst_ret_last), .inst_ret_data(inst_ret_data),
-    .inst_wr_req(inst_wr_req), .inst_wr_type(inst_wr_type), .inst_wr_addr(inst_wr_addr),
-    .inst_wr_wstrb(inst_wr_wstrb), .inst_wr_data(inst_wr_data), .inst_wr_rdy(inst_wr_rdy),
-    .data_sram_req(data_sram_req),
-    .data_sram_wr(data_sram_wr),
-    .data_sram_size(data_sram_size),
-    .data_sram_wstrb(data_sram_wstrb),
-    .data_sram_addr_ok(data_sram_addr_ok),
-    .data_sram_data_ok(data_sram_data_ok),
-    .data_sram_addr(data_sram_addr),
-    .data_sram_wdata(data_sram_wdata),
-    .data_sram_rdata(data_sram_rdata),
+    .data_rd_req(data_rd_req), .data_rd_type(data_rd_type), .data_rd_addr(data_rd_addr),
+    .data_rd_rdy(data_rd_rdy), .data_ret_valid(data_ret_valid),
+    .data_ret_last(data_ret_last), .data_ret_data(data_ret_data),
+    .data_wr_req(data_wr_req), .data_wr_type(data_wr_type), .data_wr_addr(data_wr_addr),
+    .data_wr_wstrb(data_wr_wstrb), .data_wr_data(data_wr_data), .data_wr_rdy(data_wr_rdy),
     .arid(arid),
     .araddr(araddr),
     .arlen(arlen),

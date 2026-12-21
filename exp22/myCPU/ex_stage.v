@@ -14,6 +14,7 @@ module ex_stage (
     output wire [31:0]  data_va,
     output wire         data_store,
     input  wire [31:0]  data_pa,
+    input  wire [1:0]   data_mat,
     input  wire [5:0]   data_ecode,
 
     // 来自 ID/EX 的操作数与控制信号
@@ -40,6 +41,7 @@ module ex_stage (
     // 地址与写数据在 req && addr_ok 的上升沿一起被外部接收。
     output wire         data_sram_req,
     output wire         data_sram_wr,
+    output reg          data_uncached,
     output wire [1:0]   data_sram_size,
     output wire [3:0]   data_sram_wstrb,
     output wire [31:0]  data_sram_addr,
@@ -137,6 +139,8 @@ always @(posedge clk) begin
         end else if (!translation_valid) begin
             translation_valid <= 1'b1;
             access_pa    <= data_pa;
+            // MAT 和 PA 一起锁存，等待 DCache 接收时保持同一笔请求的属性。
+            data_uncached <= data_mat != 2'b01;
             access_ecode <= data_ecode;
         end
     end

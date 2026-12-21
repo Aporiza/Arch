@@ -34,6 +34,7 @@ module wb_stage (
     input  wire [31:0]  data_va,
     input  wire         data_store,
     output wire [31:0]  data_pa,
+    output wire [1:0]   data_mat,
     output wire [5:0]   data_ecode,
 
     // 反馈给 ID 内部寄存器堆的写端口
@@ -115,7 +116,8 @@ csr u_csr (
     .current_plv(current_plv),
     .fetch_va   (fetch_va), .fetch_pa(fetch_pa), .fetch_mat(fetch_mat),
     .fetch_ecode(fetch_ecode),
-    .data_va    (data_va), .data_store(data_store), .data_pa(data_pa), .data_ecode(data_ecode)
+    .data_va    (data_va), .data_store(data_store), .data_pa(data_pa),
+    .data_mat   (data_mat), .data_ecode(data_ecode)
 );
 
 // 同步 RAM 返回一个对齐的 32 位字，按原始地址低位取出 load 的有效部分。

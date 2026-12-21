@@ -4,7 +4,8 @@ module cache (
     input  wire         resetn,
     input  wire         valid,
     input  wire         op,
-    input  wire         uncached,  // exp21 取指端的非缓存读取
+    input  wire         uncached,
+    input  wire [1:0]   size,
     input  wire [7:0]   index,
     input  wire [19:0]  tag,
     input  wire [3:0]   offset,
@@ -39,7 +40,9 @@ reg        req_op;
 reg        req_uncached;
 reg [7:0]  req_index;
 reg [19:0] req_tag;
-reg [1:0]  req_word;
+reg [3:0]  req_offset;
+reg [1:0]  req_size;
+wire [1:0] req_word = req_offset[3:2];
 reg [3:0]  req_strb;
 reg [31:0] req_data;
 
@@ -84,16 +87,18 @@ assign data_ok = resetn && ((state == LOOKUP && (hit || req_op)) ||
 wire [127:0] hit_line = hit1 ? bank_q[1] : bank_q[0];
 assign rdata = state == REFILL ? ret_data : hit_line[req_word*32 +: 32];
 
+// 非缓存访问保留原始地址、宽度和字节使能。非缓存写只发单拍写，不读回。
+wire [31:0] req_addr = {req_tag, req_index, req_offset};
+wire uncached_store = req_uncached && req_op;
+wire need_write = req_uncached ? req_op : victim_dirty;
 assign wr_req   = resetn && write_pending;
-assign wr_type  = 3'b100;
-assign wr_addr  = {victim_tag, req_index, 4'b0};
-assign wr_wstrb = 4'b1111;
-assign wr_data  = bank_q[victim_way];
-// 脏行写请求先被接收，或与读请求在同一拍被接收，然后才允许重填。
-assign rd_req   = resetn && state == REPLACE && (!write_pending || wr_rdy);
-// 非缓存取指复用 REPLACE/REFILL 的读通路，只请求一个字，不安装 Cache 行。
-assign rd_type  = req_uncached ? 3'b010 : 3'b100;
-assign rd_addr  = {req_tag, req_index, (req_uncached ? {req_word, 2'b0} : 4'b0)};
+assign wr_type  = req_uncached ? {1'b0, req_size} : 3'b100;
+assign wr_addr  = req_uncached ? req_addr : {victim_tag, req_index, 4'b0};
+assign wr_wstrb = req_uncached ? req_strb : 4'b1111;
+assign wr_data  = req_uncached ? {96'b0, req_data} : bank_q[victim_way];
+assign rd_req   = resetn && state == REPLACE && !uncached_store && !write_pending;
+assign rd_type  = req_uncached ? {1'b0, req_size} : 3'b100;
+assign rd_addr  = req_uncached ? req_addr : {req_tag, req_index, 4'b0};
 
 always @(posedge clk) begin
     if (!resetn) begin
@@ -105,10 +110,11 @@ always @(posedge clk) begin
     end else begin
         if (accept) begin
             req_op    <= op;
-            req_uncached <= uncached && !op;
+            req_uncached <= uncached;
             req_index <= index;
             req_tag   <= tag;
-            req_word  <= offset[3:2];
+            req_offset <= offset;
+            req_size   <= size;
             req_strb  <= wstrb;
             req_data  <= wdata;
         end
@@ -129,7 +135,7 @@ always @(posedge clk) begin
             IDLE: if (accept) state <= LOOKUP;
             LOOKUP: begin
                 if (req_uncached) begin
-                    state <= REPLACE;
+                    state <= req_op ? MISS : REPLACE;
                 end else if (!hit) begin
                     victim_way   <= next_victim;
                     victim_tag   <= tag_q[next_victim][19:0];
@@ -138,14 +144,17 @@ always @(posedge clk) begin
                 end else if (!accept)
                     state <= IDLE;
             end
-            MISS: if (!victim_dirty || wr_rdy) begin
-                // 在这一拍重新同步读出整个被替换行，包含最近的命中写。
-                write_pending <= victim_dirty;
+            MISS: if (!need_write || wr_rdy) begin
+                // 脏行在这一拍同步读出，包含最近的命中写。
+                write_pending <= need_write;
                 state <= REPLACE;
             end
             REPLACE: begin
-                if (wr_req && wr_rdy)
+                if (wr_req && wr_rdy) begin
                     write_pending <= 1'b0;
+                    if (uncached_store)
+                        state <= IDLE;
+                end
                 if (rd_req && rd_rdy) begin
                     refill_word <= 2'd0;
                     state <= REFILL;
@@ -203,7 +212,7 @@ generate for (way = 0; way < 2; way = way + 1) begin : ways
     for (bank = 0; bank < 4; bank = bank + 1) begin : banks
         wire store = wb_valid && wb_way == way && wb_word == bank;
         wire fill  = refill_beat && !req_uncached && victim_way == way && refill_word == bank;
-        wire read_victim = state == MISS && victim_way == way;
+        wire read_victim = state == MISS && !req_uncached && victim_dirty && victim_way == way;
         wire read_word = lookup_read && !op && offset[3:2] == bank;
         wire [7:0] addr = store ? wb_index : (fill || read_victim) ? req_index : index;
         wire [3:0] enables = fill ? 4'b1111 : store ? wb_strb : 4'b0;

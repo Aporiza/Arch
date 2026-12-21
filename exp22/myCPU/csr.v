@@ -35,6 +35,7 @@ module csr (
     input  wire [31:0] data_va,
     input  wire        data_store,
     output wire [31:0] data_pa,
+    output wire [1:0]  data_mat,
     output wire [5:0]  data_ecode
 );
 
@@ -186,7 +187,7 @@ addr_translate u_data_translate (
     .direct_mat(crmd_datm), .tlb_mat(s1_mat),
     .dmw0(dmw0), .dmw1(dmw1), .tlb_found(s1_found), .tlb_ps(s1_ps),
     .tlb_ppn(s1_ppn), .tlb_plv(s1_plv), .tlb_d(s1_d), .tlb_v(s1_v),
-    .pa(data_pa), .mat(), .ecode(data_ecode)
+    .pa(data_pa), .mat(data_mat), .ecode(data_ecode)
 );
 
 reg [12:0] ecfg_lie;
